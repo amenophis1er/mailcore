@@ -18,21 +18,40 @@ test('askedSomething looks only above the quote', () => {
   assert.equal(askedSomething('Could you review this'), true);
   assert.equal(askedSomething('Merci de valider'), true);
   assert.equal(askedSomething('Thanks, done.\n\nOn Mon, Bob wrote:\n> can you do it?'), false);
-  // a question ends a sentence; French sets a space before the mark
-  assert.equal(askedSomething('Hello, how are you doing?'), true);
-  assert.equal(askedSomething('Tu viens demain ?'), true);
-  assert.equal(askedSomething('He asked "are we done?" and left.'), true);
+  // a question ends a sentence; French sets a space before the mark; marks pile up, quotes close it
+  for (const q of ['Hello, how are you doing?', 'Tu viens demain ?', 'He asked "are we done?" and left.', 'Are you coming??', 'Is this correct?!', 'Are you coming?”', 'Ready? Then go.',
+    'Tu as vu https://example.com/doc ?', 'Le marche\u0301?', '15 % ?', 'Really...?', 'Any news?🙂', '*Are we on?*']) {
+    assert.equal(askedSomething(q), true, q);
+  }
   // a link's "?" is part of its address, however the body carries it
-  assert.equal(askedSomething('See the details about this purchase https://example.com/a?id=42&x=1'), false);
-  assert.equal(askedSomething('American Express Logo [https://cdn.example.com/logo.png?v=3] Today is your due date.'), false);
-  assert.equal(askedSomething('Open <https://example.com/track?u=1> or www.example.com/?q=1 now.'), false);
-  assert.equal(askedSomething('Stray marks: ? ?? ---?'), false);
-  // the words of a notice are not a request; the words of a request are
-  assert.equal(askedSomething('Payment reminder. Please do not reply to this message. Please visit our site.'), false);
-  assert.equal(askedSomething('Relance recouvrement amiable'), false);
-  assert.equal(askedSomething('Please confirm by Friday'), true);
-  assert.equal(askedSomething('Je vous relance au sujet du devis'), true);
-  assert.equal(askedSomething('Just following up on the invoice'), true);
+  for (const n of [
+    'See the details about this purchase https://example.com/a?id=42&x=1',
+    'American Express Logo [https://cdn.example.com/logo.png?v=3] Today is your due date.',
+    'Open <https://example.com/track?u=1> or www.example.com/?q=1 now.',
+    'Files are at ftp://example.com/urgent/please and mailto:help@example.com?subject=x',
+    'Stray marks: ? ?? ---?', 'a?b and x?y=1'
+  ]) assert.equal(askedSomething(n), false, n);
+  // but the one that ends a sentence about a link is a question
+  assert.equal(askedSomething('Is this the right site: https://example.com?'), true);
+  assert.equal(askedSomething('Did you see https://example.com/page?'), true);
+  // the words of a notice are not a request; the words of a request are, wrapped or not
+  for (const n of ['Payment reminder. Please do not reply to this message. Please visit our site.', 'Please note that your statement is ready. Please see below.', 'Relance recouvrement amiable',
+    'Please verify your identity.', 'Please use the code 123456.', 'Please try again later.', 'Merci de votre confiance.', 'Merci de votre commande.']) {
+    assert.equal(askedSomething(n), false, n);
+  }
+  for (const y of ['Please confirm.', 'Please\nsend the file', 'Please bring the keys', 'A reply, please.', 'Remind me to book the room', 'Je vous relance au sujet du devis', 'Just following up on the invoice', 'Could\nyou look at it',
+    'Please keep me posted', 'Please don’t forget to send me the file', 'Please see my questions and answer them', 'Please seek approval first', 'Just a gentle reminder about the numbers', 'Friendly reminder: I still need them',
+    'Petite relance concernant ma demande', 'Relance : devis en attente', 'Je me permets de vous relancer', 'Merci de valider', 'Merci de me rappeler']) {
+    assert.equal(askedSomething(y), true, y);
+  }
+  // a body of unclosed brackets is read in the time its length takes
+  const started = Date.now();
+  assert.equal(askedSomething('[a://'.repeat(20000)), false);
+  // and so is a link followed by a run of marks, or a body of megabytes
+  askedSomething('http://a' + '?'.repeat(200000) + 'x');
+  askedSomething('http://a' + '?.'.repeat(100000) + 'x');
+  askedSomething('word '.repeat(2_000_000));
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
 });
 
 test('snippet is one line, bounded', () => {

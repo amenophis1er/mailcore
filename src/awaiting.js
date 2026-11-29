@@ -21,18 +21,37 @@ const BULK_DOMAIN = /^(e|em|email|mail|news|newsletter|info|notify|notifications
 const BULK_BODY = /\b(unsubscribe|opt[- ]?out|manage (your )?(email )?preferences|se d[ée]sabonner|d[ée]sinscri|ne pas r[ée]pondre|do not reply|don't reply|this is an automated (message|email|notification)|automated message|this mailbox is not monitored|boîte (mail )?non surveillée)\b/i;
 const CALENDAR_SUBJECT = /^(invitation|accepted|tentative|declined|cancell?ed|updated invitation|réunion|invitation mise à jour|accepté|refusé)\s*[:(]/i;
 // What reads as a request made to the reader. A question mark counts where it ends a sentence (after a word, a
-// closing quote or bracket; French sets a space before it), not inside a link. Words every notice carries are left
-// out: a bare "please" ("please do not reply", "please visit"), "reminder" ("Payment reminder"), "relance".
+// closing quote or bracket, "…" or a unit; French sets a space before it), not inside a link and not before more of a
+// word ("a?b"). "please" counts unless it opens what every notice says ("please do not reply", "please visit",
+// "please note"); "merci de" unless it thanks for something ("merci de votre confiance"); "reminder" alone is a
+// notice's word ("Payment reminder"), "friendly reminder" and "remind me" a person's. These are words, not
+// understanding: a notice's "Need help?" still counts.
 const ASK_PATTERNS = [
-  /[\p{L}\p{N}"'»)\]][ \u00a0\u202f]?\?(?=[\s"'»)\]]|$)/u,
-  /\b(can|could|would|will) you\b/i, /\bplease (let|send|confirm|advise|reply|respond|answer|review|check|share|call|provide|sign|approve|update|tell)\b/i,
-  /\blet me know\b/i, /\bdeadline\b/i, /\bby (eod|end of day|tomorrow|monday|tuesday|wednesday|thursday|friday)\b/i,
-  /\bthoughts\??/i, /\bwaiting (for|on) (you|your)\b/i, /\bfollow(ing)?[ -]up\b/i, /\b(asap|urgent)\b/i,
-  /\b(peux|pouvez|pourrais|pourriez)[- ]?(tu|vous)\b/i, /\bmerci de\b/i, /\bs'il (te|vous) pla[iî]t\b/i, /\bstp\b|\bsvp\b/i,
-  /\btiens[- ]moi au courant\b|\btenez[- ]moi au courant\b/i, /\bdate limite\b|\béchéance\b/i, /\bc'est urgent\b|\burgent\b/i, /\bje (te|vous) relance\b/i, /\bqu'en (penses|pensez)[- ](tu|vous)\b/i
+  /[\p{L}\p{M}\p{N}"'»”’)\]%€$£.…*_][ \u00a0\u202f]{0,2}\?(?![\p{L}\p{N}=&/])/u,
+  /\b(can|could|would|will)\s+you\b/i,
+  /\bplease\b(?!\s+(do\s+not\s+reply|don['’]?t\s+reply|do\s+not\s+respond|note\b|visit\b|click\b|log\s?in\b|sign\s?in\b|go\s+to\b|allow\b|be\s+(advised|aware|informed|sure)\b|contact\s+us\b|call\s+us\b|find\s+(attached|enclosed|below)\b|see\s+(below|attached|our|the)\b|refer\b|disregard\b|ignore\b|verify\b|use\s+the\b|try\s+again\b|retain\b|keep\s+this\b))/i,
+  /\blet\s+me\s+know\b/i, /\bdeadline\b/i, /\bby\s+(eod|end\s+of\s+day|tomorrow|monday|tuesday|wednesday|thursday|friday)\b/i,
+  /\bthoughts\??/i, /\bwaiting\s+(for|on)\s+(you|your)\b/i, /\bfollow(ing)?[ -]up\b/i,
+  /\bremind\s+(me|us)\b/i, /\b(gentle|friendly|quick|kind|just\s+a)\s+reminder\b/i, /\b(asap|urgent)\b/i,
+  /\b(peux|pouvez|pourrais|pourriez)[- ]?(tu|vous)\b/i, /\bmerci\s+de\s+(?!(votre|vos|ton|ta|tes|la|le|les|l['’]|cette?|ces)\b)\S/i, /\bs'il\s+(te|vous)\s+pla[iî]t\b/i, /\bstp\b|\bsvp\b/i,
+  /\btiens[- ]moi\s+au\s+courant\b|\btenez[- ]moi\s+au\s+courant\b/i, /\bdate\s+limite\b|\béchéance\b/i, /\bc'est\s+urgent\b|\burgent\b/i,
+  /\b(je|nous)\s+(me\s+permets\s+de\s+)?(te|vous)\s+relan[cç](e|er|ons)\b|\b(petite\s+)?relance\s+(concernant|au\s+sujet|pour|sur|:)/i, /\bqu'en\s+(penses|pensez)[- ](tu|vous)\b/i
 ];
-// Links, as a plain-text body carries them: bare, in <> or [], and mail addresses. A "?" in one is part of an address.
-const LINKS = /<?\b(?:https?:\/\/|www\.|mailto:)[^\s<>\]]+>?|\[[^\]\s]*:\/\/[^\]]*\]/gi;
+// Links, as a plain-text body carries them: bare, or in <> or []. A link runs to the next space or bracket and no
+// further, so a body of a thousand unclosed brackets costs no more than its length.
+const LINKS = /[<[]?\b(?:(?:https?|ftp):\/\/|www\.|mailto:)[^\s<>\]]+[>\]]?/gi;
+const AFTER_LINK = '.,;:!?)>]\'"';
+/** Whether a link is followed by a question mark that ends the sentence, not its own ("…the site: https://x.example?"): read from its end, once. */
+function endsQuestion(link) {
+  let i = link.length - 1;
+  let asked = false;
+  while (i >= 0 && AFTER_LINK.includes(link[i])) { if (link[i] === '?') asked = true; i--; }
+  return asked && i >= 0 && link[i] !== '=' && link[i] !== '&';
+}
+/** A link out of a text, keeping the question mark that ends the sentence it closes. */
+const unlinked = (text) => text.replace(LINKS, (link) => (endsQuestion(link) ? ' link?' : ' link'));
+/** What is read of a body for a request: its start is enough, and a body of megabytes is not read to its end. */
+const ASK_READ = 20000;
 
 export function normalizeSubject(s) {
   return String(s || '').replace(/^\s*((re|fw|fwd|tr|aw|wg)\s*:\s*)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -40,7 +59,7 @@ export function normalizeSubject(s) {
 
 /** Whether a plain-text body asks its reader something, above what it quotes: a question, or the words of a request. */
 export function askedSomething(text) {
-  const t = unquoted(text).replace(LINKS, ' ');
+  const t = unlinked(unquoted(String(text || '').slice(0, ASK_READ * 4)).slice(0, ASK_READ));
   return ASK_PATTERNS.some((re) => re.test(t));
 }
 
