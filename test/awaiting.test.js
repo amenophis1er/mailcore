@@ -18,6 +18,21 @@ test('askedSomething looks only above the quote', () => {
   assert.equal(askedSomething('Could you review this'), true);
   assert.equal(askedSomething('Merci de valider'), true);
   assert.equal(askedSomething('Thanks, done.\n\nOn Mon, Bob wrote:\n> can you do it?'), false);
+  // a question ends a sentence; French sets a space before the mark
+  assert.equal(askedSomething('Hello, how are you doing?'), true);
+  assert.equal(askedSomething('Tu viens demain ?'), true);
+  assert.equal(askedSomething('He asked "are we done?" and left.'), true);
+  // a link's "?" is part of its address, however the body carries it
+  assert.equal(askedSomething('See the details about this purchase https://example.com/a?id=42&x=1'), false);
+  assert.equal(askedSomething('American Express Logo [https://cdn.example.com/logo.png?v=3] Today is your due date.'), false);
+  assert.equal(askedSomething('Open <https://example.com/track?u=1> or www.example.com/?q=1 now.'), false);
+  assert.equal(askedSomething('Stray marks: ? ?? ---?'), false);
+  // the words of a notice are not a request; the words of a request are
+  assert.equal(askedSomething('Payment reminder. Please do not reply to this message. Please visit our site.'), false);
+  assert.equal(askedSomething('Relance recouvrement amiable'), false);
+  assert.equal(askedSomething('Please confirm by Friday'), true);
+  assert.equal(askedSomething('Je vous relance au sujet du devis'), true);
+  assert.equal(askedSomething('Just following up on the invoice'), true);
 });
 
 test('snippet is one line, bounded', () => {

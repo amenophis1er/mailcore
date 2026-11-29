@@ -20,20 +20,27 @@ const ROBOT = /(^|[.\-_])(no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|norepl
 const BULK_DOMAIN = /^(e|em|email|mail|news|newsletter|info|notify|notifications?|alerts?|marketing|promo|go|reply|bounce|list|lists|t|click|links?)\./i; // e.pnc.com, email.apple.com, news.x.com…
 const BULK_BODY = /\b(unsubscribe|opt[- ]?out|manage (your )?(email )?preferences|se d[ée]sabonner|d[ée]sinscri|ne pas r[ée]pondre|do not reply|don't reply|this is an automated (message|email|notification)|automated message|this mailbox is not monitored|boîte (mail )?non surveillée)\b/i;
 const CALENDAR_SUBJECT = /^(invitation|accepted|tentative|declined|cancell?ed|updated invitation|réunion|invitation mise à jour|accepté|refusé)\s*[:(]/i;
+// What reads as a request made to the reader. A question mark counts where it ends a sentence (after a word, a
+// closing quote or bracket; French sets a space before it), not inside a link. Words every notice carries are left
+// out: a bare "please" ("please do not reply", "please visit"), "reminder" ("Payment reminder"), "relance".
 const ASK_PATTERNS = [
-  /\?/,
-  /\b(can|could|would|will) you\b/i, /\bplease\b/i, /\blet me know\b/i, /\bdeadline\b/i, /\bby (eod|end of day|tomorrow|monday|tuesday|wednesday|thursday|friday)\b/i,
-  /\bthoughts\??/i, /\bwaiting (for|on) (you|your)\b/i, /\bfollow(ing)?[ -]up\b/i, /\bremind(er)?\b/i, /\b(asap|urgent)\b/i,
+  /[\p{L}\p{N}"'»)\]][ \u00a0\u202f]?\?(?=[\s"'»)\]]|$)/u,
+  /\b(can|could|would|will) you\b/i, /\bplease (let|send|confirm|advise|reply|respond|answer|review|check|share|call|provide|sign|approve|update|tell)\b/i,
+  /\blet me know\b/i, /\bdeadline\b/i, /\bby (eod|end of day|tomorrow|monday|tuesday|wednesday|thursday|friday)\b/i,
+  /\bthoughts\??/i, /\bwaiting (for|on) (you|your)\b/i, /\bfollow(ing)?[ -]up\b/i, /\b(asap|urgent)\b/i,
   /\b(peux|pouvez|pourrais|pourriez)[- ]?(tu|vous)\b/i, /\bmerci de\b/i, /\bs'il (te|vous) pla[iî]t\b/i, /\bstp\b|\bsvp\b/i,
-  /\btiens[- ]moi au courant\b|\btenez[- ]moi au courant\b/i, /\bdate limite\b|\béchéance\b/i, /\bc'est urgent\b|\burgent\b/i, /\brelance\b/i, /\bqu'en (penses|pensez)[- ](tu|vous)\b/i
+  /\btiens[- ]moi au courant\b|\btenez[- ]moi au courant\b/i, /\bdate limite\b|\béchéance\b/i, /\bc'est urgent\b|\burgent\b/i, /\bje (te|vous) relance\b/i, /\bqu'en (penses|pensez)[- ](tu|vous)\b/i
 ];
+// Links, as a plain-text body carries them: bare, in <> or [], and mail addresses. A "?" in one is part of an address.
+const LINKS = /<?\b(?:https?:\/\/|www\.|mailto:)[^\s<>\]]+>?|\[[^\]\s]*:\/\/[^\]]*\]/gi;
 
 export function normalizeSubject(s) {
   return String(s || '').replace(/^\s*((re|fw|fwd|tr|aw|wg)\s*:\s*)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
+/** Whether a plain-text body asks its reader something, above what it quotes: a question, or the words of a request. */
 export function askedSomething(text) {
-  const t = unquoted(text);
+  const t = unquoted(text).replace(LINKS, ' ');
   return ASK_PATTERNS.some((re) => re.test(t));
 }
 
