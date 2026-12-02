@@ -214,7 +214,8 @@ helpers (`parseWhen`, `parseDuration`, `dayStart`), body helpers (`prepareBody`,
 
 With a `cacheKey` and a `dataDir`, mailcore keeps an encrypted copy of the inbox in `<dataDir>/cache.db`
 (SQLCipher): headers always, bodies of new mail, for the last 30 days by default. Per account:
-`cache: { enabled, days, bodies }`.
+`cache: { enabled, days, bodies }`. Older mail stays while a check still lists it (the newest of an inbox), so an
+inbox with nothing recent still lists.
 
 - `cacheKey` is a string, or `({ create }) => key | null`. Readers ask with `create: false` and never make a
   cache; the watcher asks with `create: true` the first time. mailcore never stores the key. A cache the key does

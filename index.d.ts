@@ -595,8 +595,11 @@ export interface MailCache {
   /** People of the cached mail (senders and fellow recipients; newsletters and robots out), most frequent first. */
   people(q?: string, opts?: { accounts?: string[]; limit?: number }): Array<Person & { n: number; /** when they last wrote, or were written to (ISO) */ last?: string }>;
   lastSync(account: string): number | null;
-  /** Drop rows older than each account's cache.days and rows of accounts no longer cached; returns rows removed. */
-  prune(): number;
+  /**
+   * Drop rows older than each account's cache.days, and rows of accounts no longer cached (removed, or their cache
+   * switched off); returns rows removed. Older mail that the checks still list (the newest of a quiet inbox) stays.
+   */
+  prune(config?: { accounts: Record<string, { cache?: CacheSettings }> }): number;
   /** Delete the database files. */
   clearCache(): void;
   cacheStats(): CacheStats | null;

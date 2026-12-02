@@ -16,6 +16,10 @@ import { createRequire } from 'node:module';
 import { MAIL_PROVIDERS } from './accounts.js';
 import { previewText } from './text.js';
 
+// How long before an account's last sync a listing may have held a row for prune to take it as still listed: a few
+// checks (see prune; never less than four of the watcher's own intervals).
+const STILL_LISTED_MS = 3600e3;
+
 /**
  * createCache({ dir, key, accounts, state, pollSeconds, fresh })
  *   dir       directory of cache.db (null: no cache)
@@ -319,16 +323,34 @@ export function createCache({ dir, key, accounts = () => ({}), state = () => ({}
     if (d) d.prepare('DELETE FROM messages WHERE id = ?').run(id);
   }
 
-  /** Drop rows older than each account's cache.days, and rows of accounts no longer cached. */
+  /**
+   * Drop rows older than each account's cache.days, and rows of accounts no longer cached (removed, or their cache
+   * switched off). Mail older than that stays while the checks still list it: a row a listing held within STILL_LISTED
+   * of the account's last sync (seen_at, set by upsertItems). A check lists the newest of an inbox whatever its age,
+   * so dropping it only had the next check put it back, as new, its bodies fetched again, and a quiet inbox list as
+   * empty in between. A row the checks have stopped listing (it left the inbox, or newer mail came) goes as before.
+   * Measured from the last sync, not from now: a watcher that was stopped for a week drops nothing it would put back.
+   * (The last sync is any write of the account's rows, not only a check's listing: one made while no watcher runs,
+   * a mail moved back to the inbox say, an hour or more after the last check, has the next prune drop what the first
+   * check then puts back. Once, and nothing is announced: left so.)
+   */
   function prune(config = { accounts: accounts() }) {
     const d = openCache();
     if (!d) return 0;
     let removed = 0;
+    const within = Math.max(STILL_LISTED_MS, 4 * (Number(pollSeconds()) || 30) * 1000);
     for (const name of Object.keys(config.accounts)) {
       const acct = config.accounts[name];
+      if (acct.cache?.enabled === false) {
+        for (const table of ['messages', 'sent']) removed += d.prepare(`DELETE FROM ${table} WHERE account = ?`).run(name).changes;
+        continue;
+      }
       const days = Number(acct.cache?.days || 30);
       const cutoff = new Date(Date.now() - days * 86400e3).toISOString();
-      removed += d.prepare('DELETE FROM messages WHERE account = ? AND received < ?').run(name, cutoff).changes;
+      const last = lastSync(name);
+      // (never synced, or a time that cannot be read: the days alone)
+      const listedSince = Number.isFinite(last) ? last - within : Number.MAX_SAFE_INTEGER;
+      removed += d.prepare('DELETE FROM messages WHERE account = ? AND received < ? AND seen_at < ?').run(name, cutoff, listedSince).changes;
       removed += d.prepare('DELETE FROM sent WHERE account = ? AND received < ?').run(name, cutoff).changes;
     }
     const names = Object.keys(config.accounts);

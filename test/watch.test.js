@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMailcore, watchCalendar } from '../src/index.js';
+import { seenWith } from '../src/watch.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
@@ -145,4 +146,16 @@ test('a poll tells the auth gate how sign-in went', async () => {
   await w.check('work');
   assert.deepEqual(heard, ['ok', 'failed:EWS_AUTH']);
   w.stop();
+});
+
+test('what is seen: mail a check still lists is not what a busier account pushes out of the list', () => {
+  // one list for all the accounts, cut at its old end: a quiet inbox's two mails, seen long ago, then a busy one's
+  const known = new Set(['quiet:1', 'quiet:2', 'busy:1', 'busy:2', 'busy:3']);
+  // the quiet inbox is checked: what it lists moves to the end (nothing is new to it)
+  assert.deepEqual(seenWith(known, ['quiet:1', 'quiet:2'], 5), ['busy:1', 'busy:2', 'busy:3', 'quiet:1', 'quiet:2']);
+  // the busy one gets two more: its own oldest go, not the quiet inbox's
+  const next = seenWith(new Set(['busy:1', 'busy:2', 'busy:3', 'quiet:1', 'quiet:2']), ['busy:4', 'busy:5', undefined, ''], 5);
+  assert.deepEqual(next, ['busy:3', 'quiet:1', 'quiet:2', 'busy:4', 'busy:5']);
+  // under the cap, nothing goes
+  assert.deepEqual(seenWith(new Set(['a']), ['b']), ['a', 'b']);
 });

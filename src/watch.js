@@ -30,6 +30,18 @@ import { isAuthError } from './client.js';
 
 const SEEN_MAX = 4000;
 
+/**
+ * What is known as seen (a Set, oldest first), with what a check just listed moved to its end; the newest `max`
+ * of it, as a list. Moved, not only added: the list is one for all the accounts and is cut at its old end, so the
+ * mail of a quiet inbox, listed at every check, must not be what a busier account pushes out. It would be taken
+ * as new again, and announced.
+ */
+export function seenWith(known, listed, max = SEEN_MAX) {
+  for (const v of listed) { if (!v) continue; known.delete(v); known.add(v); }
+  const all = Array.from(known);
+  return all.length > max ? all.slice(all.length - max) : all;
+}
+
 export class MailWatch extends EventEmitter {
   /**
    * @param {import('./core.js').Mailcore} core
@@ -80,6 +92,12 @@ export class MailWatch extends EventEmitter {
         this.log('cache disabled: ' + e.message);
         this.useCache = false;
       }
+    } else if (this.useCache) {
+      // no account is cached any more: what a cache still holds of them goes (a cache there is: none is made)
+      try {
+        const removed = core.cache.openCache() ? core.cache.prune() : 0;
+        if (removed) this.log(`cache: ${removed} rows of accounts no longer cached removed`);
+      } catch (e) { this.log('cache prune failed: ' + e.message); }
     }
     await Promise.all(names.map((n) => this.#watchAccount(core.account(n), gen)));
     return this;
@@ -223,11 +241,8 @@ export class MailWatch extends EventEmitter {
     // accounts is announced once, by whichever account polls first.
     const seenMail = new Set(state.seenMessageIds || []);
     const fresh = items.filter((i) => i.id && !known(i.id) && !(i.messageId && seenMail.has(i.messageId)));
-    for (const i of items) { if (i.id) seen.add(i.id); if (i.messageId) seenMail.add(i.messageId); }
-    let ids = Array.from(seen);
-    if (ids.length > SEEN_MAX) ids = ids.slice(ids.length - SEEN_MAX);
-    let mailIds = Array.from(seenMail);
-    if (mailIds.length > SEEN_MAX) mailIds = mailIds.slice(mailIds.length - SEEN_MAX);
+    const ids = seenWith(seen, items.map((i) => i.id));
+    const mailIds = seenWith(seenMail, items.map((i) => i.messageId));
 
     const baselined = { ...(state.baselinedAccounts || {}) };
     const wasBaselined = baselined[account] || (account === 'default' && state.baselined);

@@ -144,3 +144,62 @@ test('findCached withAny: mail from, to or copied to any of the addresses; an un
   assert.deepEqual(ids({ withAny: ['boss@example.org'], toContains: 'first_last@example.org' }), [to.id]);
 });
 
+
+test('prune drops mail older than the days kept, but not what the checks still list: a check would only put it back', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-01T12:00:00Z') });
+  const hours = (n) => t.mock.timers.tick(n * 3600e3);
+  const ago = (days) => new Date(Date.now() - days * 86400e3).toISOString();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailcore-cache-'));
+  const accounts = {
+    quiet: { provider: 'imap', email: 'me@quiet.invalid', imap: { host: '127.0.0.1' }, cache: { days: 30 } },
+    busy: { provider: 'imap', email: 'me@busy.invalid', imap: { host: '127.0.0.1' }, cache: { days: 30 } },
+    off: { provider: 'imap', email: 'me@off.invalid', imap: { host: '127.0.0.1' }, cache: { enabled: false } }
+  };
+  const mc = createMailcore({ accounts, credentials: noCreds, dataDir: dir, cacheKey: 'k'.repeat(64), state: memoryStore() });
+  t.after(() => { mc.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { cache } = mc;
+  const item = (account, n, received) => ({ id: `${account}:INBOX/7/${n}`, account, subject: `mail ${n}`, fromName: 'Ann', fromEmail: 'ann@example.com', received, isRead: false, conversationId: `T${n}`, messageId: `<${account}.${n}@x>` });
+  const held = (account) => cache.idsOf(account, 'messages').sort();
+  const ids = (items) => items.map((i) => i.id).sort();
+
+  // a quiet inbox: one recent mail, and four older than the thirty days kept. The first look lists all five (the
+  // backfill); the checks after it list the newest three only. One of those is dated older than a mail the checks
+  // do not list (put back in the inbox lately: an IMAP listing is by arrival, not by date).
+  const recent = item('quiet', 5, ago(1));
+  const back = item('quiet', 4, ago(300));
+  const old = [item('quiet', 3, ago(40)), item('quiet', 2, ago(50)), item('quiet', 1, ago(60))];
+  const page = [recent, back, old[0]];
+  cache.upsertItems('quiet', [...page, old[1], old[2]]);
+  // a busy one, whose mail of the same age is not kept on the quiet one's account, nor the other way round
+  const stale = item('busy', 1, ago(45));
+  cache.upsertItems('busy', [stale, item('busy', 2, ago(1))]);
+  // an account whose cache was switched off since: what it left is not kept
+  cache.upsertItems('off', [item('off', 1, ago(1))]);
+
+  hours(6);
+  cache.upsertItems('quiet', page); // (the checks, since)
+  cache.upsertItems('busy', [item('busy', 2, ago(1)), item('busy', 3, ago(0))]);
+  assert.equal(cache.prune(), 4); // quiet: the two the checks no longer list; busy: its old one; off: its row
+  assert.deepEqual(held('quiet'), ids(page));
+  assert.deepEqual(held('busy'), ['busy:INBOX/7/2', 'busy:INBOX/7/3']);
+  assert.deepEqual(held('off'), []);
+  // nothing is new to the next check, and the next prune finds nothing
+  assert.deepEqual(cache.upsertItems('quiet', page), []);
+  assert.equal(cache.prune(), 0);
+
+  // the mail put back is archived again in another mail app: the checks list the other two, and it goes
+  hours(6);
+  cache.upsertItems('quiet', [recent, old[0]]);
+  assert.equal(cache.prune(), 1);
+  assert.deepEqual(held('quiet'), ids([recent, old[0]]));
+
+  // the watcher stopped for a week: at its start, before any check, nothing it would put back is dropped
+  hours(7 * 24);
+  assert.equal(cache.prune(), 0);
+  assert.deepEqual(held('quiet'), ids([recent, old[0]]));
+  // nor when the inbox was listed a moment before the last sync (a check that fetched only the new mail came after)
+  cache.upsertItems('quiet', [recent, old[0]]);
+  t.mock.timers.tick(5 * 60e3);
+  cache.upsertItems('quiet', [item('quiet', 6, ago(0))]);
+  assert.equal(cache.prune(), 0);
+});
