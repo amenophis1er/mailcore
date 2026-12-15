@@ -198,7 +198,7 @@ Ids are `"<account>:<id>"` everywhere, so any id routes back to its account.
 | `people(q, { accounts?, limit? })` | people of the cached mail (senders and fellow recipients, newsletters and robots out) |
 | `client(name)`, `withClient(account, fn)` | an `AccountClient` for anything else, with the auth-retry policy |
 | `calendar.*` | `calendarAccounts listCalendars listEvents listAllEvents readEvent createEvent updateEvent deleteEvent respondToEvent freeBusy findFreeSlots resolveCalendar` |
-| `watch(opts)` → `MailWatch` | polling + push per account; events `fresh mail baseline poll failure stream calendar reminder` |
+| `watch(opts)` → `MailWatch` | polling + push per account; events `fresh mail mailchanged baseline poll failure stream calendar reminder` |
 | `watchCalendar(account, opts)` | one calendar's changes and reminders |
 | `stream(name, hooks)` | the raw push stream of one account |
 | `cache.*` | `cachedAccounts cacheUsable findCached getCached cacheStats prune clearCache`, and for a watcher of its own `upsertItems dropUnlisted reconcile noteSent applyChanges getMeta setMeta idsOf threadCounts snippets texts people …` |
@@ -244,6 +244,12 @@ purpose: a mail delivered to two of your accounts emits one `mail` event, from w
 `fresh` is the same new mail, read included (mail read in another client before the poll saw it), for what is
 about a conversation rather than an alert, such as ending a snooze. With no account, `start()` resolves at once:
 it only prunes what a cache still holds, and says so in the log.
+
+With the cache on, a poll also keeps the cache in step with what it lists, and says so with `mailchanged`:
+`{ account, changed }` when rows it holds were read or flagged in another client, `{ account, gone }` when rows
+newer than the oldest one listed are no longer listed (archived or deleted elsewhere) and are dropped. Dropping is
+for Exchange and JMAP only, which list by date received (IMAP lists by arrival), and never on the first, deeper
+poll or an empty listing. Nothing is emitted when nothing changed, nor on the first poll.
 
 Each stream's state goes to the `state` store as it changes: `streams[account]` (`{ state, at }`), and across
 the accounts `streaming`, one word from `summarize(streams)` (`connected` when every stream is, `reconnecting` while

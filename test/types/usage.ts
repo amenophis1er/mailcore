@@ -57,6 +57,7 @@ async function main(): Promise<void> {
   const gate = { blocked: () => false, ok: () => {}, failed: (e: Error) => console.error(e.message) };
   const gated = await mc.watch({ authGate: () => gate, onBody: (account, m) => console.log(account, m.authHeaders?.results.length) });
   gated.on('stream', ({ account, state, streaming }) => console.log(account, state, streaming === summarize({ [account]: { state } })));
+  gated.on('mailchanged', (c) => console.log(c.account, 'gone' in c ? c.gone : c.changed));
   gated.on('fresh', ({ account, items }) => console.log(account, items.filter((i) => i.isRead).length));
   await mc.stream('work', { onNewMail: (how) => console.log(how), onDraftsChange: () => {}, authGate: gate });
   console.log(moved.size, them.threads[0]?.to, all.calendars[0]?.writable, counts.size, people[0]?.n, changes?.reset);

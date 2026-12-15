@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMailcore, watchCalendar } from '../src/index.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createMailcore, memoryStore, watchCalendar } from '../src/index.js';
 import { seenWith, summarize, withoutStreams } from '../src/watch.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -164,10 +167,11 @@ test('what is seen: mail a check still lists is not what a busier account pushes
 /** A state store that keeps what it is given, so a second poll is past the baseline. */
 const keptState = () => { let saved = null; return { load: () => (saved ? structuredClone(saved) : null), save: (o) => { saved = o; } }; };
 
-test('fresh holds every new mail of a poll, read or not, and comes before mail; not on the baseline poll', async () => {
+test('fresh holds every new mail of a poll, read or not, and comes before mail; not on the baseline poll', async (t) => {
   const { mc, setInbox } = fakeCore({ state: keptState() });
   setInbox(async () => [{ id: 'work:1', subject: 'old', isRead: false }]);
   const w = await mc.watch({ cache: false, push: false });
+  t.after(() => w.stop());
   const heard = [];
   w.on('fresh', ({ account, items }) => heard.push(['fresh', account, items.map((i) => i.id)]));
   w.on('mail', ({ account, items }) => heard.push(['mail', account, items.map((i) => i.id)]));
@@ -201,7 +205,7 @@ function fakeCache(mc) {
   return bodies;
 }
 
-test('onBody is told of each body stored; one that throws or rejects does not fail the check', async () => {
+test('onBody is told of each body stored; one that throws or rejects does not fail the check', async (t) => {
   const accounts = { work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false }, cache: {} } };
   const { mc, setInbox } = fakeCore({ state: keptState(), accounts });
   const bodies = fakeCache(mc);
@@ -213,6 +217,7 @@ test('onBody is told of each body stored; one that throws or rejects does not fa
     if (++n === 1) throw new Error('boom');
     return Promise.reject(new Error('later'));
   } });
+  t.after(() => w.stop());
   const failures = [];
   const mail = [];
   w.on('failure', (f) => failures.push(f));
@@ -229,9 +234,10 @@ test('onBody is told of each body stored; one that throws or rejects does not fa
   w.stop();
 });
 
-test('a push checks at once when IMAP asked, after 500 ms when the server told', async () => {
+test('a push checks at once when IMAP asked, after 500 ms when the server told', async (t) => {
   const { mc, calls } = fakeCore();
   const w = await mc.watch({ cache: false });
+  t.after(() => w.stop());
   await w.start();
   const before = calls.findInbox;
   calls.hooks.onNewMail('asked', 42);
@@ -245,12 +251,13 @@ test('a push checks at once when IMAP asked, after 500 ms when the server told',
   w.stop();
 });
 
-test('start() with no account resolves, prunes what a cache holds, and stop() is safe after it', async () => {
+test('start() with no account resolves, prunes what a cache holds, and stop() is safe after it', async (t) => {
   const { mc } = fakeCore({ accounts: {} });
   let pruned = 0;
   Object.assign(mc.cache, { cachedAccounts: () => [], openCache: () => ({}), prune: () => { pruned++; return 3; } });
   const logged = [];
   const w = await mc.watch({ log: (m) => logged.push(m) });
+  t.after(() => w.stop());
   assert.equal(await w.start(), w);
   assert.equal(pruned, 1);
   assert.ok(logged.includes('no accounts to watch'));
@@ -266,6 +273,7 @@ test('an onBody that never settles is given up after 5 s: the check completes an
   const called = deferred();
   const logged = [];
   const w = await mc.watch({ push: false, log: (m) => logged.push(m), onBody: () => { called.resolve(); return new Promise(() => {}); } });
+  t.after(() => w.stop());
   const mail = [];
   w.on('mail', ({ items }) => mail.push(...items.map((i) => i.id)));
   await w.start();
@@ -284,7 +292,7 @@ test('an onBody that never settles is given up after 5 s: the check completes an
   w.stop();
 });
 
-test('stop() while a body\'s hook is pending: no further body is stored or told', async () => {
+test('stop() while a body\'s hook is pending: no further body is stored or told', async (t) => {
   const accounts = { work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false }, cache: {} } };
   const { mc, setInbox } = fakeCore({ state: keptState(), accounts });
   const bodies = fakeCache(mc);
@@ -292,6 +300,7 @@ test('stop() while a body\'s hook is pending: no further body is stored or told'
   const release = deferred();
   const told = [];
   const w = await mc.watch({ push: false, onBody: (account, m) => { told.push(m.id); called.resolve(); return release.promise; } });
+  t.after(() => w.stop());
   await w.start();
   setInbox(async () => [{ id: 'work:3', subject: 'b', isRead: false }, { id: 'work:2', subject: 'a', isRead: false }]);
   const checked = w.check('work');
@@ -322,12 +331,13 @@ test('push in one word: an account removed since the last run does not hold it a
   assert.equal(summarize({ home: { state: 'connected' }, work: { state: 'off' } }), 'off');
 });
 
-test('start() lets the push states of the run before go and keeps the rest; also with no account', async () => {
+test('start() lets the push states of the run before go and keeps the rest; also with no account', async (t) => {
   for (const accounts of [undefined, {}]) {
     const kept = keptState();
     kept.save({ seenIds: ['work:1'], lastPollAt: 1, streaming: 'reconnecting', streamingAt: 1, streams: { gone: { state: 'reconnecting', at: 1 } } });
     const { mc } = fakeCore({ state: kept, accounts });
     const w = await mc.watch({ cache: false, push: false });
+    t.after(() => w.stop());
     await w.start();
     const st = kept.load();
     assert.deepEqual(st.streams, {});
@@ -338,7 +348,7 @@ test('start() lets the push states of the run before go and keeps the rest; also
   }
 });
 
-test('a stream state change writes streams, streaming and streamingAt in one save, and the stream event carries the summary', async () => {
+test('a stream state change writes streams, streaming and streamingAt in one save, and the stream event carries the summary', async (t) => {
   const accounts = {
     work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false } },
     home: { provider: 'ews', host: 'https://y', email: 'me@y', calendar: { watch: false } }
@@ -349,6 +359,7 @@ test('a stream state change writes streams, streaming and streamingAt in one sav
   const hooks = {};
   mc.stream = async (name, h) => { hooks[name] = h; return { start() {}, stop() {} }; };
   const w = await mc.watch({ cache: false });
+  t.after(() => w.stop());
   const heard = [];
   w.on('stream', (e) => heard.push(e));
   await w.start();
@@ -380,7 +391,7 @@ test('a stream state change writes streams, streaming and streamingAt in one sav
   assert.equal(saved.streaming, 'off');
 });
 
-test('a state that cannot be read at a stream change is not saved over; the event still comes', async () => {
+test('a state that cannot be read at a stream change is not saved over; the event still comes', async (t) => {
   const saves = [];
   let saved = null;
   let failLoad = false;
@@ -388,6 +399,7 @@ test('a state that cannot be read at a stream change is not saved over; the even
   let hooks;
   mc.stream = async (name, h) => { hooks = h; return { start() {}, stop() {} }; };
   const w = await mc.watch({ cache: false });
+  t.after(() => w.stop());
   const heard = [];
   w.on('stream', (e) => heard.push([e.account, e.state, e.streaming]));
   await w.start();
@@ -403,4 +415,129 @@ test('a state that cannot be read at a stream change is not saved over; the even
   assert.deepEqual(saved.seenIds, ['work:1'], 'the other keys are kept');
   assert.ok(saved.baselinedAccounts.work);
   w.stop();
+});
+
+const PROVIDERS = {
+  ews: { provider: 'ews', host: 'https://x', email: 'me@x' },
+  jmap: { provider: 'jmap', email: 'me@x', jmap: { session: 'https://x/jmap/session' } },
+  imap: { provider: 'imap', email: 'me@x', imap: { host: '127.0.0.1' } }
+};
+
+/** A mailcore with a real cache in a temporary folder, one account `work` of the given provider, and a listing the test sets. */
+function cachedCore(t, provider, cache = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailcore-watch-'));
+  const mc = createMailcore({ accounts: { work: { ...PROVIDERS[provider], calendar: { watch: false }, cache: { bodies: false, ...cache } } }, credentials: { getPassword: async () => ({ password: 'x' }) }, dataDir: dir, cacheKey: 'k'.repeat(64), state: memoryStore() });
+  const watchers = []; // stopped before the folder goes, whatever the test's outcome
+  t.after(() => { for (const w of watchers) w.stop(); mc.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  let listing = [];
+  const fetched = [];
+  mc.withClient = async (name, fn) => fn({ findInbox: async () => listing.map((i) => ({ ...i })), getMessage: async (id, o) => { fetched.push(id); return { id, body: 'b', bodyType: o.bodyType }; } });
+  const at = (h) => new Date(Date.now() - h * 3600e3).toISOString();
+  const mail = (n, h, extra = {}) => ({ id: `work:${n}`, subject: `mail ${n}`, received: at(h), isRead: false, isFlagged: false, messageId: `<${n}@x>`, ...extra });
+  const held = () => mc.cache.idsOf('work').sort();
+  const watch = async (o) => { const w = await mc.watch(o); watchers.push(w); return w; };
+  return { mc, mail, held, watch, fetched, list: (items) => { listing = items; } };
+}
+
+for (const provider of ['ews', 'jmap', 'imap']) {
+  test(`a check drops cached rows its listing no longer holds: ${provider}`, async (t) => {
+    const { mc, mail, held, list, watch } = cachedCore(t, provider);
+    const old = mail(9, 50); // older than the oldest row listed: never dropped by a check
+    // the first, larger listing fills the cache: it drops nothing, not even a row cached before that it does not hold
+    mc.cache.upsertItems('work', [mail(5, 2.5)]);
+    list([mail(1, 1), mail(2, 2), mail(3, 3), old]);
+    const w = await watch({ push: false });
+    const changes = [];
+    w.on('mailchanged', (c) => changes.push(c));
+    await w.start();
+    assert.deepEqual(held(), ['work:1', 'work:2', 'work:3', 'work:5', 'work:9']);
+    assert.deepEqual(changes, []);
+    // mail 2 and 5 left the inbox; mail 9 is beyond what the page lists now
+    list([mail(1, 1), mail(3, 3)]);
+    await w.check('work');
+    if (provider === 'imap') {
+      assert.deepEqual(held(), ['work:1', 'work:2', 'work:3', 'work:5', 'work:9'], 'IMAP lists by arrival: nothing dropped');
+      assert.deepEqual(changes, []);
+    } else {
+      assert.deepEqual(held(), ['work:1', 'work:3', 'work:9']);
+      assert.deepEqual(changes, [{ account: 'work', gone: 2 }]);
+    }
+    // an empty listing drops nothing (there is no oldest row to go by)
+    changes.length = 0;
+    list([]);
+    await w.check('work');
+    assert.equal(held().length, provider === 'imap' ? 5 : 3);
+    assert.deepEqual(changes, []);
+    w.stop();
+  });
+}
+
+test('mailchanged: rows read or flagged elsewhere, before fresh and mail; nothing when nothing changed', async (t) => {
+  const { mail, list, watch } = cachedCore(t, 'ews');
+  list([mail(1, 1), mail(2, 2), mail(3, 3)]);
+  const w = await watch({ push: false });
+  const heard = [];
+  for (const e of ['mailchanged', 'fresh', 'mail']) w.on(e, (p) => heard.push([e, e === 'mailchanged' ? p : p.items.map((i) => i.id)]));
+  await w.start();
+  assert.deepEqual(heard, [], 'not on the first poll');
+  list([mail(4, 0.5), mail(1, 1, { isRead: true }), mail(2, 2, { isFlagged: true }), mail(3, 3)]);
+  await w.check('work');
+  assert.deepEqual(heard, [['mailchanged', { account: 'work', changed: 2 }], ['fresh', ['work:4']], ['mail', ['work:4']]]);
+  heard.length = 0;
+  await w.check('work');
+  assert.deepEqual(heard, [], 'nothing changed: nothing said');
+  // gone and changed in one check: two events, changed first
+  list([mail(4, 0.5, { isRead: true }), mail(1, 1, { isRead: true }), mail(3, 3)]);
+  await w.check('work');
+  assert.deepEqual(heard, [['mailchanged', { account: 'work', changed: 1 }], ['mailchanged', { account: 'work', gone: 1 }]]);
+  w.stop();
+});
+
+test('cache off (the watcher or the account): no row dropped, no mailchanged', async (t) => {
+  for (const [opts, cache] of [[{ cache: false }, {}], [{}, { enabled: false }]]) {
+    const { mc, mail, held, list, watch } = cachedCore(t, 'ews', cache);
+    mc.cache.upsertItems('work', [mail(1, 1), mail(2, 2), mail(3, 3)]);
+    list([mail(1, 1, { isRead: true }), mail(2, 2), mail(3, 3)]);
+    const w = await watch({ push: false, ...opts });
+    const changes = [];
+    w.on('mailchanged', (c) => changes.push(c));
+    await w.start();
+    const before = held(); // (an account whose cache is off has its rows pruned at start, as before)
+    list([mail(1, 1), mail(3, 3)]);
+    await w.check('work');
+    assert.deepEqual(held(), before);
+    assert.deepEqual(changes, []);
+    w.stop();
+  }
+});
+
+test('a watcher stopped by a mailchanged listener drops nothing more and says nothing more', async (t) => {
+  const { mail, held, list, watch } = cachedCore(t, 'ews');
+  list([mail(1, 1), mail(2, 2), mail(3, 3)]);
+  const w = await watch({ push: false });
+  await w.start();
+  const changes = [];
+  w.on('mailchanged', (c) => { changes.push(c); w.stop(); });
+  list([mail(1, 1, { isRead: true }), mail(3, 3)]);
+  await w.check('work');
+  assert.deepEqual(changes, [{ account: 'work', changed: 1 }]);
+  assert.deepEqual(held(), ['work:1', 'work:2', 'work:3'], 'the unlisted row is still cached');
+});
+
+test('a mailchanged listener that throws costs a log line, not the rest of the check', async (t) => {
+  const { mail, held, list, fetched, watch } = cachedCore(t, 'ews', { bodies: true });
+  const logged = [];
+  list([mail(1, 1), mail(2, 2), mail(3, 3)]);
+  const w = await watch({ push: false, log: (m) => logged.push(m) });
+  await w.start();
+  const heard = [];
+  w.on('mailchanged', (c) => { heard.push(c); if (c.changed) throw new Error('listener'); });
+  w.on('mail', ({ items }) => heard.push(items.map((i) => i.id)));
+  list([mail(4, 0.5), mail(1, 1, { isRead: true }), mail(3, 3)]);
+  await w.check('work');
+  assert.deepEqual(heard, [{ account: 'work', changed: 1 }, { account: 'work', gone: 1 }, ['work:4']]);
+  assert.deepEqual(held(), ['work:1', 'work:3', 'work:4'], 'the unlisted row dropped');
+  assert.deepEqual(fetched, ['work:4', 'work:4'], 'the new body fetched (text and HTML)');
+  assert.deepEqual(logged.filter((m) => /mailchanged listener failed/.test(m)), ['[work] mailchanged listener failed: listener']);
+  assert.ok(!logged.some((m) => /cache write failed/.test(m)));
 });

@@ -12,6 +12,7 @@
 //   'mail'      { account, items }       new, unread mail (after the first poll, which only sets the baseline)
 //   'baseline'  { account, count }       first poll of an account
 //   'poll'      { account, items }       every successful poll (all items listed)
+//   'mailchanged' { account, changed } | { account, gone }   cached rows a poll found read/flagged elsewhere, or dropped
 //   'failure'   { account, error, failures }   a poll failed (failures in a row)
 //   'stream'    { account, state, streaming }   push state: connected | reconnecting | off; streaming: summarize() of all
 //   'calendar'  { account, changes }     calendar changes (with calendar: true), see calendar-watch.js
@@ -265,10 +266,27 @@ export class MailWatch extends EventEmitter {
     // first poll with a cache: backfill a deeper slice of headers
     const backfill = caching && !(this.#state().baselinedAccounts || {})[account];
     const items = await client.findInbox({ limit: backfill ? 100 : 25 });
+    // the account's usual page of the inbox, newest first: the only listing that may drop what it does not hold
+    // (not the deeper first one; any other listing, such as one of the new mail only, must leave this false)
+    const usualPage = !backfill;
     if (!this.#alive(gen)) return;
     if (caching) {
       try {
-        const newIds = core.cache.upsertItems(account, items);
+        const report = {};
+        const newIds = core.cache.upsertItems(account, items, report);
+        // read or flagged in another mail client, among the mail just listed: a list on screen should follow
+        if (report.changed && !backfill) this.#mailChanged({ account, changed: report.changed });
+        if (!this.#alive(gen)) return;
+        // What the server lists is the inbox down to its oldest row: a cached row newer than that and not
+        // listed has left the inbox (archived or deleted here or in another client), and goes now rather
+        // than at the next full reconciliation. A second is left at the edge: mail of the same second as
+        // the last row listed may be the row after it.
+        const oldest = items.length ? Date.parse(items[items.length - 1].received) : NaN;
+        // (Exchange and JMAP list by date received, exactly; an IMAP listing is by arrival, which may not be the same order)
+        if ((acct.provider === 'ews' || acct.provider === 'jmap') && usualPage && !Number.isNaN(oldest)) {
+          const dropped = core.cache.dropUnlisted(account, items, new Date(oldest + 1000).toISOString());
+          if (dropped && this.#alive(gen)) { this.log(`[${account}] cache: ${dropped} no longer in the inbox`); this.#mailChanged({ account, gone: dropped }); }
+        }
         if (acct.cache.bodies !== false && !backfill) await this.#cacheBodies(client, account, items.filter((i) => newIds.includes(i.id)), gen);
       } catch (e) {
         this.log(`[${account}] cache write failed: ${e.message}`);
@@ -307,6 +325,11 @@ export class MailWatch extends EventEmitter {
 
   // Fetch and store the text + HTML bodies of newly seen mail (two calls per
   // mail; new-mail volume is low). Failures only cost the cached body.
+  // A listener's failure costs a log line, not the rest of the check (the drop, the bodies, 'fresh' and 'mail').
+  #mailChanged(payload) {
+    try { this.emit('mailchanged', payload); } catch (e) { this.log(`[${payload.account}] mailchanged listener failed: ${e?.message || e}`); }
+  }
+
   // Stopped meanwhile: the loop ends, nothing more is stored or told.
   async #cacheBodies(client, account, items, gen) {
     for (const item of items.slice(0, 10)) {

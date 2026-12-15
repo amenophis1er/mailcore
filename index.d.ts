@@ -641,6 +641,8 @@ export interface MailWatchEvents {
   mail: [{ account: string; items: ListItem[] }];
   baseline: [{ account: string; count: number }];
   poll: [{ account: string; items: ListItem[] }];
+  /** What a poll changed in the cache: rows held whose read or flag state changed elsewhere, or rows dropped as no longer in the inbox (Exchange, JMAP). Not on the first poll; nothing when nothing changed. */
+  mailchanged: [{ account: string; changed: number } | { account: string; gone: number }];
   failure: [{ account: string; error: Error; failures: number }];
   /** streaming: push across all the accounts in one word (summarize()), as saved in the state. */
   stream: [{ account: string; state: 'connected' | 'reconnecting' | 'off' | string; streaming: 'connected' | 'reconnecting' | 'off' }];
