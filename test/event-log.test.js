@@ -126,3 +126,36 @@ test('events() reports a gap first, and ends when the log closes', async () => {
   assert.equal(log.closed, true);
   assert.deepEqual(await log.wait({ timeout: 60 }), { events: [], cursor: 4 }, 'a closed log answers at once');
 });
+
+test('a cursor ahead of an empty, reset log gets a gap at once, not a wait', async () => {
+  const log = new EventLog({ store: { load() { throw new Error('unreadable'); }, save() {} } });
+  assert.deepEqual(gapInfo(240, log.queue, log.seq), { gap: true, oldest: null, lost: null });
+  const r = await Promise.race([log.wait({ after: 240, timeout: 60 }), new Promise((res) => setTimeout(() => res('hung'), 100))]);
+  assert.deepEqual(r, { events: [], cursor: 0, gap: true, oldest: null, lost: null });
+  assert.equal(log.waiters.size, 0);
+});
+
+test('a cursor ahead of a reset log reads it from its start, with the gap', async () => {
+  const log = new EventLog();
+  for (let i = 0; i < 3; i++) log.append('newmail', { account: 'a', rule: 'r' });
+  const r = await log.wait({ after: 240, timeout: 60 });
+  assert.deepEqual(r.events.map((e) => e.seq), [1, 2, 3]);
+  assert.equal(r.cursor, 3);
+  assert.equal(r.gap, true);
+  assert.equal(r.oldest, 1);
+  assert.equal(r.lost, null);
+  assert.deepEqual(await log.wait({ after: r.cursor, timeout: 0 }), { events: [], cursor: 3 }, 'back in step');
+});
+
+test('a cursor ahead of a reset log reports the gap at once even when nothing matches', async () => {
+  const log = new EventLog();
+  for (let i = 0; i < 3; i++) log.append('newmail', { account: 'a', rule: null });
+  const r = await Promise.race([log.wait({ after: 240, timeout: 60, filter: { rule: 'boss' } }), new Promise((res) => setTimeout(() => res('hung'), 100))]);
+  assert.deepEqual(r, { events: [], cursor: 3, gap: true, oldest: 1, lost: null });
+  assert.equal(log.waiters.size, 0);
+  const ac = new AbortController();
+  const seen = [];
+  const done = (async () => { for await (const e of log.events({ after: 240, filter: { match: 'all' }, signal: ac.signal })) { seen.push(e.gap ? `gap:${e.lost}` : e.seq); if (seen.length === 4) ac.abort(); } })();
+  await done;
+  assert.deepEqual(seen, ['gap:null', 1, 2, 3]);
+});

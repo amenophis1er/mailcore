@@ -4,7 +4,9 @@
 // keeps the last cursor it saw and asks for what came after it, so nothing
 // is missed across restarts when the log is persisted ({ load, save }).
 // The queue is bounded (last 500 by default): a cursor older than the oldest
-// event kept gets { gap: true, oldest, lost } and should resync.
+// event kept gets { gap: true, oldest, lost } and should resync. A cursor
+// ahead of the log (the log was lost or reset since) is the worst gap:
+// { gap: true, oldest, lost: null }, answered at once from the log's start.
 //
 // Filters: { match: 'rules' | 'all', account, rule, types }
 //   mail events (newmail, wake) pass match=rules only when they carry `rule`;
@@ -18,8 +20,11 @@ export const MAIL_TYPES = new Set(['newmail', 'wake']);
 /**
  * A cursor older than the oldest event still retained means events in
  * between are gone (the queue is bounded): { gap: true, oldest, lost }, else {}.
+ * A cursor ahead of `seq` means the log was reset since the reader looked:
+ * { gap: true, oldest, lost: null } (how many were missed cannot be known).
  */
 export function gapInfo(after, queue, seq) {
+  if (after > seq) return { gap: true, oldest: queue.length ? queue[0].seq : null, lost: null };
   const oldest = queue.length ? queue[0].seq : seq + 1;
   if (after >= oldest - 1) return {};
   return { gap: true, oldest: queue.length ? oldest : null, lost: Math.min(seq, oldest - 1) - after };
@@ -97,14 +102,19 @@ export class EventLog extends EventEmitter {
    * seconds with events: []. after 'now' (or null) = from the current cursor.
    * `signal` (AbortSignal) ends the wait early with events: [] — at once
    * when it is already aborted — and so does close().
+   * An `after` ahead of the log's cursor (the log was reset) is answered at
+   * once, matching or not, from the start of what the log holds, with
+   * { gap: true, oldest, lost: null } and the log's real cursor.
    */
   wait({ after = 'now', timeout = 90, filter = {}, limit = 50, signal } = {}) {
-    const from = after == null || after === 'now' ? this.seq : Math.max(0, Number(after) || 0);
+    let from = after == null || after === 'now' ? this.seq : Math.max(0, Number(after) || 0);
     const gap = after != null && after !== 'now' ? gapInfo(from, this.queue, this.seq) : {};
+    const reset = from > this.seq; // the log restarted below this cursor: read it from its start, answer now
+    if (reset) from = 0;
     const max = Math.min(100, Math.max(1, Number(limit) || 50));
     const ready = this.since(from, filter);
     const result = (events) => ({ events, cursor: events.length ? events[events.length - 1].seq : this.seq, ...gap });
-    if (ready.length) return Promise.resolve(result(ready.slice(0, max)));
+    if (ready.length || reset) return Promise.resolve(result(ready.slice(0, max)));
     if (!(timeout > 0) || this.closed || signal?.aborted) return Promise.resolve(result([]));
     return new Promise((resolve) => {
       const w = { filter, timer: null, resolve: null };
@@ -127,13 +137,14 @@ export class EventLog extends EventEmitter {
    * or the log is closed. Each event carries its `seq`: keep it as the cursor.
    * When `after` predates what the bounded queue still holds, a
    * { type: 'gap', gap: true, oldest, lost, cursor } notice comes first:
-   * resync rather than trust the stream.
+   * resync rather than trust the stream. A cursor ahead of the log (reset)
+   * gets the same notice with lost: null, then the log from its start.
    */
   async *events({ after = 'now', filter = {}, signal } = {}) {
     let cursor = after == null || after === 'now' ? 'now' : Number(after) || 0;
     while (!signal?.aborted && !this.closed) {
       const r = await this.wait({ after: cursor, timeout: 3600, filter, signal });
-      if (r.gap) yield { type: 'gap', gap: true, oldest: r.oldest ?? null, lost: r.lost ?? 0, cursor: typeof cursor === 'number' ? cursor : this.seq };
+      if (r.gap) yield { type: 'gap', gap: true, oldest: r.oldest ?? null, lost: r.lost === undefined ? 0 : r.lost, cursor: typeof cursor === 'number' ? cursor : this.seq };
       for (const e of r.events) yield e;
       cursor = r.cursor;
     }

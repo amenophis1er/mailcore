@@ -205,7 +205,9 @@ Ids are `"<account>:<id>"` everywhere, so any id routes back to its account.
 | `google.login`, `google.beginLogin`, `google.signedIn`, `google.tokens`, `google.contacts` | Google sign-in and contacts (above) |
 
 Also exported: `EventLog` (a cursor-backed, bounded, optionally persisted event queue with long-poll `wait()` and
-an async iterator `events()`), rule matching (`ruleMatches`, `matchRule`, `accountOk`, `inQuietHours`), date
+an async iterator `events()`; a cursor older than what the log keeps, or ahead of it because the log was lost
+and restarted, comes back with `gap: true`, and in the second case `lost: null` and the log read from its start, at
+once), rule matching (`ruleMatches`, `matchRule`, `accountOk`, `inQuietHours`), date
 helpers (`parseWhen`, `parseDuration`, `dayStart`), body helpers (`prepareBody`, `replaceAboveQuote`,
 `htmlToText`, …), thread helpers, stores (`jsonFileStore`, `memoryStore`), and account normalization
 (`normalizeAccount`, `jmapSessionUrl`, `PROVIDERS`, …).

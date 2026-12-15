@@ -725,9 +725,18 @@ export function watchCalendar(core: Mailcore, opts: CalendarWatchOptions & { acc
 
 export interface LogEvent { ts: string; type: string; seq?: number; gap?: never; account?: string; rule?: string | null; [extra: string]: unknown }
 export interface EventFilter { match?: 'rules' | 'all'; account?: string | null; rule?: string | null; types?: string[] | null }
-/** Yielded by EventLog.events() when the cursor predates the oldest event kept: resync. */
-export interface GapNotice { type: 'gap'; gap: true; oldest: number | null; lost: number; cursor: number }
-export interface WaitResult { events: LogEvent[]; cursor: number; gap?: true; oldest?: number | null; lost?: number }
+/**
+ * Yielded by EventLog.events() when the cursor predates the oldest event kept: resync.
+ * Also when the cursor is ahead of the log (the log was lost or reset since): then `lost` is null
+ * (unknown) and the events that follow are the log's from its start.
+ */
+export interface GapNotice { type: 'gap'; gap: true; oldest: number | null; lost: number | null; cursor: number }
+/**
+ * `gap` is set when events were missed: the cursor predates the oldest event kept (`lost` counts them),
+ * or it is ahead of the log, which was reset (`lost: null`, unknown); that case is answered at once,
+ * even with no matching event, with the log's events from its start and its real cursor.
+ */
+export interface WaitResult { events: LogEvent[]; cursor: number; gap?: true; oldest?: number | null; lost?: number | null }
 
 export class EventLog extends EventEmitter<{ event: [LogEvent] }> {
   constructor(opts?: { max?: number; store?: StateStore<{ seq: number; events: LogEvent[] }>; now?: () => Date });
@@ -743,7 +752,8 @@ export class EventLog extends EventEmitter<{ event: [LogEvent] }> {
 
 export const QUEUED_TYPES: Set<string>;
 export const MAIL_TYPES: Set<string>;
-export function gapInfo(after: number, queue: LogEvent[], seq: number): { gap?: true; oldest?: number | null; lost?: number };
+/** { gap: true, oldest, lost } for a cursor older than the oldest event kept; lost: null for one ahead of `seq` (reset); else {}. */
+export function gapInfo(after: number, queue: LogEvent[], seq: number): { gap?: true; oldest?: number | null; lost?: number | null };
 export function matchesFilter(event: LogEvent, filter?: EventFilter): boolean;
 
 // --- the instance -------------------------------------------------------------
