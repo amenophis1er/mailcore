@@ -79,6 +79,8 @@ const manifest: MailTool[] = mailTools({ allowSend: false }); // no core needed
 const text: string = MAIL_INSTRUCTIONS;
 let sendingOn = false;
 const live: MailTool[] = mailTools({ allowSend: () => sendingOn, sendDisabledHint: 'turn it on' }); // asked at each call
+const checked: MailTool[] = mailTools({ attachmentsDir: '/data/attachments', readAttachment: async (p: string) => new Uint8Array(p.length) }); // bytes from the product's own read
+void checked;
 sendingOn = true;
 void manifest; void text; void live;
 async function tools(core: Mailcore): Promise<void> {

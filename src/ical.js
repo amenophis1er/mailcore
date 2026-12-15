@@ -512,21 +512,28 @@ function durationMs(p) {
  * reply clears it on ORGANIZER. A leftover flag in one block would otherwise
  * keep that occurrence silent (or loud) on its own.
  */
-export function applySchedulingAcross(lines, uid, { schedule = true, partstat } = {}) {
+export function applySchedulingAcross(lines, uid, { schedule = true, partstat, organizer = false } = {}) {
   const blocks = veventBlocks(lines, uid).all.filter((b) => b.uid === uid);
   const inBlock = (i) => blocks.some((b) => i > b.begin && i < b.end);
   return lines.map((l, i) => {
     if (!inBlock(i)) return l;
     const name = propName(l);
-    if (partstat) return name === 'ORGANIZER' && !partstat.scheduleAgent ? withoutParam(l, 'SCHEDULE-AGENT') : l;
+    // a reply: its policy on ORGANIZER in every block (a silent one must not leave an override loud)
+    if (partstat) return name !== 'ORGANIZER' ? l : partstat.scheduleAgent ? withParam(l, 'SCHEDULE-AGENT', partstat.scheduleAgent) : withoutParam(l, 'SCHEDULE-AGENT');
+    // a notifying write clears a leftover flag on ORGANIZER too; a silent one marks it only when asked (organizer: true)
+    if (name === 'ORGANIZER') return schedule ? withoutParam(l, 'SCHEDULE-AGENT') : organizer ? withParam(l, 'SCHEDULE-AGENT', 'CLIENT') : l;
     if (name !== 'ATTENDEE') return l;
     return schedule ? withoutParam(l, 'SCHEDULE-AGENT') : withParam(l, 'SCHEDULE-AGENT', 'CLIENT');
   });
 }
 
-/** The whole object marked for a silent write (every attendee SCHEDULE-AGENT=CLIENT), e.g. before a silent DELETE. */
+/**
+ * The whole object marked for a silent write, e.g. before a silent DELETE: every ATTENDEE
+ * and the ORGANIZER SCHEDULE-AGENT=CLIENT, so neither cancellations (we organise) nor a
+ * DECLINED reply (we were invited) go out.
+ */
 export function markSilent(data, uid) {
-  return join(applySchedulingAcross(unfold(data), uid, { schedule: false }));
+  return join(applySchedulingAcross(unfold(data), uid, { schedule: false, organizer: true }));
 }
 
 // --- one occurrence of a series -------------------------------------------------

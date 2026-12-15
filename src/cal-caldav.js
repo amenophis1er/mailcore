@@ -297,13 +297,15 @@ export class CaldavCalendar {
         return r.etag || '';
       };
       if (occurrence) { // one occurrence: an EXDATE on the series (attendees are told, or not, by the server as for any edit)
-        await put(notify ? excludeOccurrence(obj.data, uid, occurrence, { tz: this.tz }) : editEvent(excludeOccurrence(obj.data, uid, occurrence, { tz: this.tz }), uid, {}, { schedule: false }));
+        // silent: ORGANIZER marked too, or an invited attendee's EXDATE is answered with a DECLINED reply
+        await put(notify ? excludeOccurrence(obj.data, uid, occurrence, { tz: this.tz }) : markSilent(editEvent(excludeOccurrence(obj.data, uid, occurrence, { tz: this.tz }), uid, {}, { schedule: false }), uid));
         return true;
       }
-      // a silent cancellation (RFC 6638 §3.2.1.3): mark every attendee SCHEDULE-AGENT=CLIENT, then delete
-      if (/^ATTENDEE/im.test(obj.data)) changeKey = await put(markSilent(obj.data, uid));
+      // a silent cancellation (RFC 6638 §3.2.1.3): mark every attendee and the organizer SCHEDULE-AGENT=CLIENT, then delete
+      if (/^(ATTENDEE|ORGANIZER)/im.test(obj.data)) changeKey = await put(markSilent(obj.data, uid));
     }
-    const res = await this.send({ method: 'DELETE', url: href, headers: changeKey ? { 'if-match': changeKey } : {} });
+    // silent: Schedule-Reply: F (RFC 6638 §8.1) — an invited attendee's DELETE sends no DECLINED reply either
+    const res = await this.send({ method: 'DELETE', url: href, headers: { ...(changeKey ? { 'if-match': changeKey } : {}), ...(notify ? {} : { 'schedule-reply': 'F' }) } });
     if (res.status === 412) throw new Error('the event changed in the calendar since it was read — fetch it again');
     if (res.status === 404 || res.status === 410) return true;
     if (res.status < 200 || res.status >= 300) throw new Error(`the server answered ${res.status} when deleting the event`);

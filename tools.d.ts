@@ -39,12 +39,22 @@ export interface MailToolsOptions {
    * function send_draft is always in the set and refuses while sending is off.
    */
   allowSend?: boolean | (() => boolean);
-  /** Default directory of save_attachments; default <core.dataDir>/attachments. */
+  /**
+   * Directory of save_attachments; default <core.dataDir>/attachments. An agent's `dir` is a
+   * sub-folder of it: absolute paths and `..` are refused, and so is any folder that, every
+   * symbolic link resolved, is not this directory (resolved too) or inside it.
+   */
   attachmentsDir?: string | null;
   /** How save_attachments' description names that directory; default the path. */
   attachmentsLabel?: string;
   /** End of the refusal message when sending is off. */
   sendDisabledHint?: string;
+  /**
+   * Where add_attachment gets a file's bytes. When given, the tool never opens the path itself
+   * (a product checks and reads in one step, so the file cannot be swapped in between); a throw
+   * is the tool's error, with its message. The attachment is still named after the path.
+   */
+  readAttachment?: (path: string) => Buffer | Uint8Array | Promise<Buffer | Uint8Array>;
 }
 
 /** Static: no mailcore instance needed to list them (a manifest can declare them). */

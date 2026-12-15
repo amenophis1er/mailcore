@@ -146,18 +146,19 @@ export function calendarApi(core) {
     return withAuthRetry((c) => c.createEvent({ ...fields, calendar: target.calendar, ...(target.mailbox ? { mailbox: target.mailbox } : {}), timeZone: core.timeZone }), null, name);
   }
 
+  // notify always reaches the backend as a boolean: false (or a reading that is not a meeting) never falls back to a backend's default
   /** Update with the item's current changeKey fetched when not supplied; refuses silent meeting edits unless allowed. */
   async function updateEvent({ id, changeKey, notify = true, ...fields }) {
     return withAuthRetry(async (c) => {
       const cur = await c.getEvent(id);
-      return c.updateEvent({ ...fields, id, changeKey: changeKey || cur.changeKey, notify: notify && cur.isMeeting, timeZone: core.timeZone });
+      return c.updateEvent({ ...fields, id, changeKey: changeKey || cur.changeKey, notify: !!(notify && cur.isMeeting), timeZone: core.timeZone });
     }, null, id);
   }
 
   async function deleteEvent(id, { changeKey, notify = true } = {}) {
     return withAuthRetry(async (c) => {
       const cur = await c.getEvent(id);
-      return c.deleteEvent(id, changeKey || cur.changeKey, { notify: notify && cur.isMeeting });
+      return c.deleteEvent(id, changeKey || cur.changeKey, { notify: !!(notify && cur.isMeeting) });
     }, null, id);
   }
 
@@ -165,7 +166,7 @@ export function calendarApi(core) {
     return withAuthRetry(async (c) => {
       const cur = await c.getEvent(id);
       if (!cur.isMeeting) throw new Error('that event is not a meeting invitation');
-      return c.respondToEvent(id, changeKey || cur.changeKey, response, { message, notify });
+      return c.respondToEvent(id, changeKey || cur.changeKey, response, { message, notify: !!notify });
     }, null, id);
   }
 

@@ -20,6 +20,9 @@
 // Sending is refused unless allowSend: send_draft is left out (or, when allowSend is a
 // function, kept and refusing), and the calendar tools throw before anything would mail
 // another person. A function is asked at each such point, after the tool's last await.
+// Each calendar tool decides once, after its last read, whether the call may notify, and
+// passes that decision down as an explicit notify: true | false, so a later reading of the
+// event (by the calendar function, a retry) can never turn a silent call into a notifying one.
 
 import path from 'node:path';
 import fs from 'node:fs';
@@ -49,9 +52,12 @@ export const MAIL_INSTRUCTIONS = mailInstructions({ allowSend: false });
  *   attachmentsDir    default target of save_attachments (default <core.dataDir>/attachments)
  *   attachmentsLabel  how the description names it (default: attachmentsDir, or <dataDir>/attachments)
  *   sendDisabledHint  what the refusal tells the user to do to allow sending
+ *   readAttachment    (path) => bytes (or a promise of them): add_attachment gets the file's bytes
+ *                     only from it and never opens the path itself (a product's own checked read)
  * Each tool: run(core, args, ctx?) → the data the MCP server sends as JSON text.
  */
-export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel, sendDisabledHint = 'enable sending in the caller\'s config to allow it' } = {}) {
+export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel, sendDisabledHint = 'enable sending in the caller\'s config to allow it', readAttachment } = {}) {
+  if (readAttachment !== undefined && typeof readAttachment !== 'function') throw new TypeError('mailTools: readAttachment must be a function');
   if (attachmentsLabel === undefined) attachmentsLabel = attachmentsDir || '<dataDir>/attachments';
   const accountSchema = z.string().optional().describe('Account name (default: all accounts)');
   const calendarArg = z.string().optional().describe('Own calendar by name or id (default: the default calendar), or a colleague\'s email for their shared calendar');
@@ -63,6 +69,15 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
   // called right before the step that sends or notifies, never across an await
   const needSend = (what) => {
     if (!sendAllowed()) throw new Error(`${what} would send mail to other people — disabled: ${sendDisabledHint}`);
+  };
+  // The one decision of a call that may notify other people, taken after the tool's last read:
+  // true only when the caller wants it, the event as just read would notify someone, and sending
+  // is allowed; a call that would notify while sending is off is refused. Anything else is false,
+  // passed down explicitly so that no later reading or default can turn it into a notification.
+  const decideNotify = (what, { wanted, wouldNotify }) => {
+    if (!wanted || !wouldNotify) return false;
+    needSend(what);
+    return true;
   };
 
   // what a handler needs from one core; built per core, once
@@ -77,6 +92,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
       json: (data) => data,
       when: (v) => (v == null || v === '' ? undefined : parseWhen(v)),
       needSend,
+      decideNotify,
       // listings span every account unless `account` is given; ids route to their account
       mail: {
         findInbox: (o, account) => core.find(account, o, () => {}),
@@ -185,9 +201,12 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
     },
     ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
     async ({ id, only, dir }) => {
-      if (!dir && !attachmentsDir) throw new Error('save_attachments: pass dir (no default attachments directory is configured)');
-      const target = dir || path.join(attachmentsDir, id.replace(/[^\w.-]+/g, '_').slice(-80));
-      return json(await saveAttachments(id, target, { only }));
+      if (!attachmentsDir) throw new Error('save_attachments: no attachments directory is configured (attachmentsDir), and dir is only taken inside it');
+      // the folder, every link in it resolved, must be attachmentsDir (resolved too) or inside it
+      const { base, target } = await saveDirIn(attachmentsDir, dir === undefined || dir === '' ? id.replace(/[^\w.-]+/g, '_').slice(-80) : dir);
+      // resolved paths are for the check only: each saved path is named from attachmentsDir as it was given
+      const saved = await saveAttachments(id, target, { only });
+      return json(saved.map((s) => ({ ...s, path: path.join(attachmentsDir, path.relative(base, s.path)) })));
     }),
   tool('get_thread', 'read',
     {
@@ -273,7 +292,8 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
     async ({ id, changeKey, path: filePath, inline, contentId }) => {
       const p = path;
       if (!p.isAbsolute(filePath)) throw new Error('path must be absolute');
-      const data = fs.readFileSync(filePath);
+      // with readAttachment the bytes come only from it (the path is never opened here); its throw is this tool's error
+      const data = readAttachment ? bytesOf(await readAttachment(filePath)) : fs.readFileSync(filePath);
       if (data.length > 25 * 1024 * 1024) throw new Error('file exceeds the 25 MB attachment limit');
       return json(
         await mail.addAttachment(id, changeKey, {
@@ -427,8 +447,9 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
       const s = cal.parseWhen(start);
       const e = end ? cal.parseWhen(end) : new Date(s.getTime() + (allDay ? 86400e3 : (durationMinutes || 30) * 60e3));
       const invites = (attendees || []).length + (optionalAttendees || []).length > 0;
-      if (invites) needSend('create_event with attendees');
-      return json(await cal.createEvent({ account, calendar, subject, start: s, end: e, allDay, location, body, attendees: attendees || [], optionalAttendees: optionalAttendees || [], reminderMinutes, showAs, notify: true }));
+      // no read here: attendees decide; without them an explicit no-notify goes down
+      const notify = decideNotify('create_event with attendees', { wanted: true, wouldNotify: invites });
+      return json(await cal.createEvent({ account, calendar, subject, start: s, end: e, allDay, location, body, attendees: attendees || [], optionalAttendees: optionalAttendees || [], reminderMinutes, showAs, notify }));
     },
     { effectFor: (core, { attendees, optionalAttendees }) => ((attendees || []).length + (optionalAttendees || []).length > 0 ? 'others' : 'own-calendar') }),
   tool('update_event', 'others',
@@ -448,12 +469,12 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
         optionalAttendees: z.array(z.string()).optional()
       }
     },
-    ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
+    ({ core, mail, cal, json, when, decideNotify }) =>
     async ({ id, start, end, attendees, optionalAttendees, ...rest }) => {
       const cur = await cal.readEvent(id);
-      // asked after the read: sending may have been switched off while it was awaited
-      if (cur.isMeeting || (attendees || []).length || (optionalAttendees || []).length) needSend('update_event on a meeting');
-      return json(await cal.updateEvent({ id, start: when(start), end: when(end), attendees, optionalAttendees, ...rest, notify: true }));
+      // decided once, after the read (sending may have been switched off while it was awaited); passed down as is
+      const notify = decideNotify('update_event on a meeting', { wanted: true, wouldNotify: !!(cur.isMeeting || (attendees || []).length || (optionalAttendees || []).length) });
+      return json(await cal.updateEvent({ id, start: when(start), end: when(end), attendees, optionalAttendees, ...rest, notify }));
     },
     { effectFor: async (core, { id, attendees, optionalAttendees }) => ((attendees || []).length || (optionalAttendees || []).length || (await core.calendar.readEvent(id)).isMeeting ? 'others' : 'own-calendar') }),
   tool('delete_event', 'others',
@@ -461,12 +482,12 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
       description: 'Delete an event (to Deleted Items). As organizer of a meeting this SENDS cancellations (needs mcp.allowSend); as an attendee it just removes it from your calendar.',
       inputSchema: { id: z.string() }
     },
-    ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
+    ({ cal, json, decideNotify }) =>
     async ({ id }) => {
       const cur = await cal.readEvent(id);
-      // asked after the read, as in update_event
-      if (cur.isMeeting) needSend('delete_event on a meeting');
-      return json({ ok: await cal.deleteEvent(id, { notify: true }) });
+      // decided once, after the read, as in update_event
+      const notify = decideNotify('delete_event on a meeting', { wanted: true, wouldNotify: !!cur.isMeeting });
+      return json({ ok: await cal.deleteEvent(id, { notify }) });
     },
     { effectFor: async (core, { id }) => ((await core.calendar.readEvent(id)).isMeeting ? 'others' : 'own-calendar') }),
   tool('respond_to_event', 'others',
@@ -479,13 +500,47 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
         notify: z.boolean().optional().describe('Default true')
       }
     },
-    ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
+    ({ cal, json, decideNotify }) =>
     async ({ id, response, message, notify }) => {
-      const send = notify !== false;
-      if (send) needSend('respond_to_event');
+      const cur = await cal.readEvent(id);
+      // decided once, after the read: an answer goes to the organizer of a meeting only
+      const send = decideNotify('respond_to_event', { wanted: notify !== false, wouldNotify: !!cur.isMeeting });
       return json({ ok: await cal.respondToEvent(id, response, { message, notify: send }) });
     })
   ];
+}
+
+/**
+ * The folder `rel` inside `root`, created as needed: { base: root resolved, target: the folder
+ * as a real path (every symbolic link resolved) }, refused unless it is the resolved root itself or inside it. Each level is made
+ * only inside a parent already found to be inside, so a refused call creates nothing outside.
+ * An absolute `rel` or one with a `..` segment is refused outright.
+ */
+async function saveDirIn(root, rel) {
+  const fsp = fs.promises;
+  const refuse = () => new Error(`save_attachments: dir must be a folder inside the attachments directory (relative, no "..", no link leading out of it): ${rel}`);
+  const raw = String(rel);
+  const parts = raw.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
+  if (path.isAbsolute(raw) || path.win32.isAbsolute(raw) || parts.includes('..')) throw refuse();
+  await fsp.mkdir(root, { recursive: true });
+  const base = await fsp.realpath(root); // attachmentsDir may itself be a link: compared resolved against resolved
+  const within = (p) => { const r = path.relative(base, p); return r === '' || (!r.startsWith('..') && !path.isAbsolute(r)); };
+  let cur = base;
+  for (const part of parts) {
+    const next = path.join(cur, part);
+    try { await fsp.mkdir(next); } catch (e) { if (e.code !== 'EEXIST') throw e; } // never follows a link: one there is EEXIST
+    try { cur = await fsp.realpath(next); } catch { throw refuse(); }
+    if (!within(cur)) throw refuse();
+    if (!(await fsp.stat(cur)).isDirectory()) throw refuse();
+  }
+  return { base, target: cur };
+}
+
+/** What readAttachment gave, as a Buffer (a Buffer or a Uint8Array, nothing else). */
+function bytesOf(v) {
+  if (Buffer.isBuffer(v)) return v;
+  if (v instanceof Uint8Array) return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+  throw new TypeError('readAttachment must return a Buffer or a Uint8Array');
 }
 
 function mimeFor(file) {
