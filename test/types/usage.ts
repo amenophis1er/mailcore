@@ -1,6 +1,6 @@
 // Compiled (not run) by `npm run typecheck`: the public API as a strict
 // NodeNext TypeScript consumer sees it.
-import { createMailcore, summarize, EventLog, matchRule, parseWhen, googleContacts, googleContactOf, type Mailcore, type ListItem, type CredentialsProvider, type GoogleContact, type GoogleContactsResult } from '@amenophis1er/mailcore';
+import { createMailcore, summarize, syncFolder, reconcileCache, reconcileSent, EventLog, matchRule, parseWhen, googleContacts, googleContactOf, type Mailcore, type ListItem, type CredentialsProvider, type GoogleContact, type GoogleContactsResult } from '@amenophis1er/mailcore';
 
 const credentials: CredentialsProvider = {
   async getPassword(account, { refresh }) {
@@ -57,7 +57,13 @@ async function main(): Promise<void> {
   const gate = { blocked: () => false, ok: () => {}, failed: (e: Error) => console.error(e.message) };
   const gated = await mc.watch({ authGate: () => gate, onBody: (account, m) => console.log(account, m.authHeaders?.results.length) });
   gated.on('stream', ({ account, state, streaming }) => console.log(account, state, streaming === summarize({ [account]: { state } })));
-  gated.on('mailchanged', (c) => console.log(c.account, 'gone' in c ? c.gone : c.changed));
+  gated.on('mailchanged', (c) => console.log(c.account, 'gone' in c ? c.gone : c.changed, 'added' in c ? c.added + c.read + c.flagged : 0));
+  const synced = await mc.watch({ sync: true });
+  synced.on('drafts', ({ account }) => console.log(account));
+  const step = await syncFolder(mc, c, 'work', 'inbox', { allFlags: true, alive: () => true });
+  const settled = await reconcileCache(mc, c, 'work', { dryRun: true });
+  const sentThreads = await reconcileSent(mc, c, 'work');
+  console.log(step && 'reset' in step ? step.reset : step?.items?.length, settled?.complete, sentThreads?.added);
   gated.on('fresh', ({ account, items }) => console.log(account, items.filter((i) => i.isRead).length));
   await mc.stream('work', { onNewMail: (how) => console.log(how), onDraftsChange: () => {}, authGate: gate });
   console.log(moved.size, them.threads[0]?.to, all.calendars[0]?.writable, counts.size, people[0]?.n, changes?.reset);

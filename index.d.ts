@@ -627,6 +627,13 @@ export interface MailWatchOptions {
   calendar?: boolean;
   /** Write headers and new bodies to the cache; default true. */
   cache?: boolean;
+  /**
+   * Keep the cache in step with the server beyond what a check lists (with the cache on); default false. IMAP: after
+   * each check, the difference since the last look (a push cuts it short). Whole listings, a few seconds after the
+   * first check and then every 15 minutes (IMAP: only with no difference to take, or once a day). And `drafts` events,
+   * which depend on `sync` alone (also with the cache off).
+   */
+  sync?: boolean;
   calendarSnapshot?: (account: string) => StateStore;
   /** One gate per account, shared by its poll, stream and calendar watcher. */
   authGate?: (account: string) => AuthGate | null | undefined;
@@ -642,13 +649,32 @@ export interface MailWatchEvents {
   baseline: [{ account: string; count: number }];
   poll: [{ account: string; items: ListItem[] }];
   /** What a poll changed in the cache: rows held whose read or flag state changed elsewhere, or rows dropped as no longer in the inbox (Exchange, JMAP). Not on the first poll; nothing when nothing changed. */
-  mailchanged: [{ account: string; changed: number } | { account: string; gone: number }];
+  mailchanged: [{ account: string; changed: number } | { account: string; gone: number } | MailChangedInStep];
+  /** sync: true. The drafts changed (Exchange: the Drafts folder; JMAP: the account's Emails); one event per burst. */
+  drafts: [{ account: string }];
   failure: [{ account: string; error: Error; failures: number }];
   /** streaming: push across all the accounts in one word (summarize()), as saved in the state. */
   stream: [{ account: string; state: 'connected' | 'reconnecting' | 'off' | string; streaming: 'connected' | 'reconnecting' | 'off' }];
   calendar: [{ account: string; changes: CalendarChange[] }];
   reminder: [Reminder];
 }
+
+/** sync: true, IMAP. What the pass after a check changed in the cache, by the difference since the last look: added is mail no check saw (its body fetched). Emitted when one of them is not 0. */
+export interface MailChangedInStep { account: string; read: number; flagged: number; gone: number; added: number }
+
+/** What syncFolder changed; `items` (not enumerable): the inbox rows it added, for their bodies to be fetched. */
+export interface FolderInStep { read: number; flagged: number; gone: number; added: number; readonly items?: ListItem[] }
+export interface InStepOptions {
+  /** Asked after each answer of the server: false, nothing more is written and null is returned. */
+  alive?: () => boolean;
+}
+/** IMAP: bring the cache of a folder in step by the difference since it was last looked at. { reset: true }: no difference to take (the whole listing is due); null where it does not apply. */
+export function syncFolder(core: Mailcore, client: AccountClient, account: string, folder: 'inbox' | 'sent', opts?: InStepOptions & { allFlags?: boolean }): Promise<FolderInStep | { reset: true } | null>;
+/** List the whole cached span of the inbox and make the cache match it. dryRun: what was listed, nothing written. */
+export function reconcileCache(core: Mailcore, client: AccountClient, account: string, opts?: InStepOptions & { log?: (message: string) => void; dryRun?: false }): Promise<{ added: number; removed: number } | null>;
+export function reconcileCache(core: Mailcore, client: AccountClient, account: string, opts: InStepOptions & { log?: (message: string) => void; dryRun: true }): Promise<{ listed: number; complete: boolean; span: string; items: ListItem[] } | null>;
+/** Note the thread of each sent message of the cached span, and forget those no longer there. null: no cache, or a server without thread ids. */
+export function reconcileSent(core: Mailcore, client: AccountClient, account: string, opts?: InStepOptions & { log?: (message: string) => void }): Promise<{ added: number; removed: number } | null>;
 
 /** Push across the accounts, in one word: 'connected' when every stream is, 'reconnecting' when one is finding its way back, else 'off' (none at all included). */
 export function summarize(streams: Record<string, { state: string }> | null | undefined): 'connected' | 'reconnecting' | 'off';

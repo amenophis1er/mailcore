@@ -14,6 +14,7 @@ export { htmlToText, plainText } from './text.js';
 export { AccountClient, splitId, idParts, isAuthError } from './client.js';
 export { PROVIDERS, MAIL_PROVIDERS, CACHE_DEFAULTS, CALENDAR_DEFAULTS, ACCOUNT_DEFAULTS, normalizeAccount, normalizeAccounts, calendarProvider, hasMail, displayNameOf, jmapSessionUrl } from './accounts.js';
 export { MailWatch, summarize } from './watch.js';
+export { syncFolder, reconcileCache, reconcileSent } from './sync.js';
 export { watchCalendar } from './calendar-watch.js';
 export { EventLog, gapInfo, matchesFilter, QUEUED_TYPES, MAIL_TYPES } from './event-log.js';
 export { ruleMatches, matchRule, accountOk, inQuietHours, splitList } from './rules.js';

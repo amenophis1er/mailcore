@@ -13,6 +13,8 @@
 //   'baseline'  { account, count }       first poll of an account
 //   'poll'      { account, items }       every successful poll (all items listed)
 //   'mailchanged' { account, changed } | { account, gone }   cached rows a poll found read/flagged elsewhere, or dropped
+//               { account, read, flagged, gone, added }   (sync: true, IMAP) what the pass after a check changed
+//   'drafts'    { account }              (sync: true) the drafts changed: one event per burst
 //   'failure'   { account, error, failures }   a poll failed (failures in a row)
 //   'stream'    { account, state, streaming }   push state: connected | reconnecting | off; streaming: summarize() of all
 //   'calendar'  { account, changes }     calendar changes (with calendar: true), see calendar-watch.js
@@ -29,15 +31,35 @@
 // onBody (optional): (account, message) => void, told of each body the
 // watcher fetched and stored in the cache (the message as fetched: its
 // authHeaders among the rest). A hook that throws is logged, nothing more.
+//
+// sync (optional, default false): the cache is also kept in step with the
+// server beyond what a check lists (see sync.js). On IMAP, after each check,
+// on the same connection, by the difference since the last look (read,
+// flagged, gone, and mail no check saw, whose bodies are fetched and told to
+// onBody); a push cuts that pass short. Whole listings, one at a time, a few
+// seconds after the first check and then every RECONCILE_MINUTES (on IMAP only
+// where there is no difference to take, or once every WHOLE_HOURS). And the
+// stream's drafts changes become 'drafts' events (with sync alone: the cache on or off).
 
 import { EventEmitter } from 'node:events';
 import { calendarProvider, hasMail } from './accounts.js';
 import { isAuthError } from './client.js';
+import { syncFolder, reconcileCache, reconcileSent } from './sync.js';
 
 const SEEN_MAX = 4000;
 /** How long a check waits for an onBody hook before it goes on without it. */
 const ON_BODY_MS = 5000;
 const LATE = Symbol('late');
+/** sync: how long after an account's first check the cache is first settled by whole listings. */
+const SETTLE_FIRST_MS = 5000;
+/** sync: how often it is settled again; on IMAP also how often sent mail and every flag are asked about. */
+const RECONCILE_MINUTES = 15;
+/** sync, IMAP: how often the cache is settled by a whole listing, on top of being kept in step by differences. */
+const WHOLE_HOURS = 24;
+/** sync: a burst of drafts changes is one 'drafts' event, this long after the last. */
+const DRAFTS_BURST_MS = 1500;
+/** What a check's use of its connection ends with when a push cut its pass short: not a failure, and the connection is not kept. */
+const CUT_SHORT = Symbol('cut short');
 
 /**
  * What is known as seen (a Set, oldest first), with what a check just listed moved to its end; the newest `max`
@@ -71,9 +93,9 @@ export function withoutStreams(state) {
 export class MailWatch extends EventEmitter {
   /**
    * @param {import('./core.js').Mailcore} core
-   * @param {{ accounts?: string[], pollSeconds?: number, push?: boolean, calendar?: boolean, cache?: boolean, log?: Function, calendarSnapshot?: (account: string) => { load(): any, save(o: any): void }, authGate?: (account: string) => { blocked(): boolean, ok(): void, failed(e: Error): void }, onBody?: (account: string, message: any) => any }} [o]
+   * @param {{ accounts?: string[], pollSeconds?: number, push?: boolean, calendar?: boolean, cache?: boolean, sync?: boolean, log?: Function, calendarSnapshot?: (account: string) => { load(): any, save(o: any): void }, authGate?: (account: string) => { blocked(): boolean, ok(): void, failed(e: Error): void }, onBody?: (account: string, message: any) => any }} [o]
    */
-  constructor(core, { accounts, pollSeconds, push = true, calendar = true, cache = true, log, calendarSnapshot, authGate, onBody } = {}) {
+  constructor(core, { accounts, pollSeconds, push = true, calendar = true, cache = true, sync = false, log, calendarSnapshot, authGate, onBody } = {}) {
     super();
     this.core = core;
     this.names = accounts || null;
@@ -81,6 +103,7 @@ export class MailWatch extends EventEmitter {
     this.push = push;
     this.calendar = calendar;
     this.useCache = cache;
+    this.sync = sync;
     this.log = log || core.log;
     this.calendarSnapshot = calendarSnapshot;
     this.authGate = authGate;
@@ -170,6 +193,130 @@ export class MailWatch extends EventEmitter {
     return t;
   }
 
+  /** Collapse a burst of calls into one, `ms` after the last (nothing after stop()). */
+  #burst(gen, fn, ms) {
+    let timer = null;
+    return () => { if (timer) { clearTimeout(timer); this.timeouts.delete(timer); } timer = this.#later(gen, fn, ms); };
+  }
+
+  // (from a timer: a listener that throws would otherwise end the process)
+  #emitSafely(event, payload) {
+    try { this.emit(event, payload); } catch (e) { this.log(`[${payload.account}] ${event} listener failed: ${e?.message || e}`); }
+  }
+
+  /**
+   * sync, one account: the cache kept in step with the server beyond what a check lists. pass(client): IMAP, after
+   * each check, on its connection, the difference since the last look (read, flagged, gone, and mail no check saw);
+   * it ends with CUT_SHORT when cut() (a push) cut it short. settle(): the whole listings, on connections of their own.
+   */
+  #keeper(acct, gen, authGate) {
+    const core = this.core;
+    const name = acct.name;
+    const log = this.log;
+    const alive = () => this.#alive(gen);
+    let sentLookedAt = 0;
+    let allFlagsAt = 0;
+    // Whole listings run on a connection of their own, one after the other, each folder asked for at most once at
+    // a time. A difference is never taken of a folder while its whole listing runs, nor a whole listing begun while
+    // a difference is being applied: two writers with two marks could leave the older one's view behind the newer mark.
+    const wholes = new Map(); // folder → its whole listing, in progress or waiting
+    let wholeQueue = Promise.resolve();
+    let stepping = Promise.resolve(); // the difference pass in progress, if any
+    let inFlight = null; // and its { client, cut }
+    const whole = (folder) => {
+      if (!alive()) return Promise.resolve();
+      if (!wholes.has(folder)) {
+        const run = async () => {
+          try {
+            await stepping.catch(() => {});
+            if (!alive()) return;
+            // where the folder stands is taken first: what changes during the listing is then in the next difference
+            const stand = await core.withClient(name, (client) => client.changesIn(folder, { mark: null }));
+            if (!alive()) return;
+            if (folder === 'inbox') await core.withClient(name, (client) => reconcileCache(core, client, name, { log, alive }));
+            else await core.withClient(name, (client) => reconcileSent(core, client, name, { log, alive }));
+            if (!alive()) return;
+            if (stand?.mark) { core.cache.setMeta(`sync:${name}:${folder}`, JSON.stringify(stand.mark)); core.cache.setMeta(`sync:${name}:${folder}:whole`, String(Date.now())); }
+          } catch (e) {
+            if (alive()) log(`[${name}] ${folder === 'inbox' ? 'cache reconcile' : 'sent threads'} failed: ${e.message}`);
+          } finally {
+            wholes.delete(folder);
+          }
+        };
+        const queued = wholeQueue.then(run);
+        wholeQueue = queued;
+        wholes.set(folder, queued);
+      }
+      return wholes.get(folder);
+    };
+    const step = async (client, run) => {
+      if (acct.cache?.enabled === false || core.cache.openCache() === null) return;
+      try {
+        // a server that keeps no change counter is asked for every flag of the cached span, at the old pace
+        const allFlags = Date.now() - allFlagsAt > RECONCILE_MINUTES * 60e3;
+        const r = wholes.has('inbox') ? null : await syncFolder(core, client, name, 'inbox', { allFlags, alive });
+        if (!alive()) return;
+        if (r?.reset) whole('inbox');
+        else if (r) {
+          if (allFlags) allFlagsAt = Date.now();
+          // a mail the difference saw before a check did: the check will not take it for new, so its body is fetched here
+          if (r.items?.length && acct.cache?.bodies !== false) await this.#cacheBodies(client, name, r.items, gen);
+          if (!alive()) return;
+          if (r.read || r.flagged || r.gone || r.added) {
+            log(`[${name}] in step: ${[r.read && `${r.read} read state`, r.flagged && `${r.flagged} flag`, r.gone && `${r.gone} gone`, r.added && `${r.added} added`].filter(Boolean).join(', ')}`);
+            this.#mailChanged({ account: name, read: r.read, flagged: r.flagged, gone: r.gone, added: r.added });
+          }
+        }
+        if (alive() && Date.now() - sentLookedAt > RECONCILE_MINUTES * 60e3 && !wholes.has('sent')) {
+          sentLookedAt = Date.now();
+          const sent = await syncFolder(core, client, name, 'sent', { alive }).catch((e) => { if (!/no "sent" folder/.test(e.message)) throw e; return null; });
+          if (!alive()) return;
+          if (sent?.reset) whole('sent');
+          else if (sent && (sent.added || sent.gone)) log(`[${name}] sent threads: ${sent.added} added, ${sent.gone} gone`);
+        }
+      } catch (e) {
+        // the next check tries again; the daily listing settles what is left
+        if (!run.cut && alive()) log(`[${name}] could not bring the cache in step: ${e.message}`);
+      }
+    };
+    return {
+      async pass(client) {
+        if (!alive()) return; // (stopped while the check listed)
+        const run = { client, cut: false };
+        inFlight = run;
+        stepping = step(client, run).finally(() => { if (inFlight === run) inFlight = null; });
+        await stepping;
+        if (run.cut) throw CUT_SHORT;
+      },
+      // its connection let go, which ends what was waiting on it (the use then ends with CUT_SHORT: not kept)
+      cut() {
+        if (!inFlight || inFlight.cut) return;
+        inFlight.cut = true;
+        const c = inFlight.client;
+        Promise.resolve().then(() => c.close?.()).catch(() => {});
+      },
+      settle: async () => {
+        if (!alive() || authGate?.blocked()) return;
+        if (acct.provider === 'imap') {
+          // kept in step by differences (pass): the whole listing only when there is no mark yet, or once a day
+          try {
+            if (acct.cache?.enabled === false || core.cache.openCache() === null) return;
+            for (const folder of ['inbox', 'sent']) {
+              const last = Number(core.cache.getMeta(`sync:${name}:${folder}:whole`)) || 0;
+              if (!core.cache.getMeta(`sync:${name}:${folder}`) || Date.now() - last > WHOLE_HOURS * 3600e3) await whole(folder);
+            }
+          } catch (e) {
+            log(`[${name}] cache reconcile failed: ${e.message}`); // a cache that cannot be opened is no reason for the watcher to stop
+          }
+          return;
+        }
+        try { await core.withClient(name, (client) => reconcileCache(core, client, name, { log, alive })); } catch (e) { if (alive()) log(`[${name}] cache reconcile failed: ${e.message}`); }
+        if (!alive()) return;
+        try { await core.withClient(name, (client) => reconcileSent(core, client, name, { log, alive })); } catch (e) { if (alive()) log(`[${name}] sent threads not refreshed: ${e.message}`); }
+      }
+    };
+  }
+
   async #watchAccount(acct, gen) {
     const core = this.core;
     const name = acct.name;
@@ -178,14 +325,20 @@ export class MailWatch extends EventEmitter {
     let ticking = false;
     let again = false; // a push arrived mid-poll: run once more right after
     const authGate = this.authGate?.(name) || undefined;
+    // sync: the cache kept in step beyond what a check lists (with the cache on)
+    const keeper = mail && this.sync && this.useCache ? this.#keeper(acct, gen, authGate) : null;
     const tick = async () => {
       if (!mail || !this.#alive(gen) || authGate?.blocked()) return;
       if (ticking) { again = true; return; }
       ticking = true;
       try {
-        await core.withClient(name, (client) => this.#poll(client, name, gen), {
+        await core.withClient(name, async (client) => {
+          await this.#poll(client, name, gen);
+          // IMAP: the cache is then brought in step, on the same connection (a kept one, in a later step)
+          if (keeper && acct.provider === 'imap' && this.#alive(gen)) await keeper.pass(client);
+        }, {
           onRefresh: () => this.log(`[${name}] password rejected — asking for fresh credentials…`)
-        });
+        }).catch((e) => { if (e !== CUT_SHORT) throw e; });
         failures = 0;
         authGate?.ok();
       } catch (e) {
@@ -203,6 +356,11 @@ export class MailWatch extends EventEmitter {
     if (mail) {
       await tick();
       this.#every(gen, tick, Math.max(15, this.pollSeconds || core.pollSeconds) * 1000);
+      // the check only looks at the newest mail; this settles the rest of the cached span
+      if (keeper) {
+        this.#later(gen, keeper.settle, SETTLE_FIRST_MS);
+        this.#every(gen, keeper.settle, RECONCILE_MINUTES * 60e3);
+      }
     }
     if (!this.#alive(gen)) return;
 
@@ -232,9 +390,15 @@ export class MailWatch extends EventEmitter {
         onNewMail: (how = 'told', from = null) => {
           if (!this.#alive(gen)) return;
           if (from != null) this.#newFrom.set(name, this.#newFrom.has(name) ? Math.min(this.#newFrom.get(name), from) : from);
+          // new mail does not wait behind the cache being brought in step: that pass is cut short (its connection is
+          // let go, which ends it; the difference is taken again at a later check) and the mail is looked for now
+          keeper?.cut();
           this.#later(gen, tick, how === 'asked' ? 0 : 500);
         },
         onCalendarChange: calendar ? () => calendar.refresh() : undefined,
+        // sync: a client that shows drafts reloads them. One event per burst: a draft being typed elsewhere is
+        // saved every few seconds, each save several notifications
+        onDraftsChange: this.sync ? this.#burst(gen, () => this.#emitSafely('drafts', { account: name }), DRAFTS_BURST_MS) : undefined,
         authGate,
         onState: (s) => {
           if (!this.#alive(gen)) return;

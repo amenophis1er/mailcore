@@ -198,7 +198,7 @@ Ids are `"<account>:<id>"` everywhere, so any id routes back to its account.
 | `people(q, { accounts?, limit? })` | people of the cached mail (senders and fellow recipients, newsletters and robots out) |
 | `client(name)`, `withClient(account, fn)` | an `AccountClient` for anything else, with the auth-retry policy |
 | `calendar.*` | `calendarAccounts listCalendars listEvents listAllEvents readEvent createEvent updateEvent deleteEvent respondToEvent freeBusy findFreeSlots resolveCalendar` |
-| `watch(opts)` → `MailWatch` | polling + push per account; events `fresh mail mailchanged baseline poll failure stream calendar reminder` |
+| `watch(opts)` → `MailWatch` | polling + push per account; events `fresh mail mailchanged drafts baseline poll failure stream calendar reminder` |
 | `watchCalendar(account, opts)` | one calendar's changes and reminders |
 | `stream(name, hooks)` | the raw push stream of one account |
 | `cache.*` | `cachedAccounts cacheUsable findCached getCached cacheStats prune clearCache`, and for a watcher of its own `upsertItems dropUnlisted reconcile noteSent applyChanges getMeta setMeta idsOf threadCounts snippets texts people …` |
@@ -250,6 +250,24 @@ With the cache on, a poll also keeps the cache in step with what it lists, and s
 newer than the oldest one listed are no longer listed (archived or deleted elsewhere) and are dropped. Dropping is
 for Exchange and JMAP only, which list by date received (IMAP lists by arrival), and never on the first, deeper
 poll or an empty listing. Nothing is emitted when nothing changed, nor on the first poll.
+
+`sync: true` (off by default) keeps the cache in step with the server beyond what a check lists, as a long-running
+app wants it:
+
+- On IMAP, right after each check and on its connection, the cache takes the difference since the folder was last
+  looked at: read and flag state, mail that left, and mail no check saw (its body is fetched and told to `onBody`).
+  It says so with `mailchanged` `{ account, read, flagged, gone, added }`. A push cuts that pass short: the mail
+  is looked for at once, and the difference is taken again at the next check. Sent mail is looked at the same
+  way every 15 minutes.
+- Whole listings of the cached span (inbox, and the threads of sent mail) run one at a time, on connections of
+  their own: 5 seconds after an account's first check, then every 15 minutes. On IMAP only where there is no
+  difference to take (no mark yet, a mailbox rebuilt) or once a day. They say nothing.
+- The stream's drafts changes become `drafts` `{ account }`, one per burst (1.5 s after the last). This one depends
+  on `sync` alone: it comes with the cache off too (the two above need the cache on).
+
+Nothing of it runs, writes or is emitted after `stop()`. The functions are exported for a watcher of your own:
+`syncFolder(core, client, account, 'inbox' | 'sent', { allFlags })`, `reconcileCache(core, client, account, { dryRun })`
+and `reconcileSent(core, client, account)`.
 
 Each stream's state goes to the `state` store as it changes: `streams[account]` (`{ state, at }`), and across
 the accounts `streaming`, one word from `summarize(streams)` (`connected` when every stream is, `reconnecting` while
