@@ -265,7 +265,20 @@ app wants it:
 - The stream's drafts changes become `drafts` `{ account }`, one per burst (1.5 s after the last). This one depends
   on `sync` alone: it comes with the cache off too (the two above need the cache on).
 
-Nothing of it runs, writes or is emitted after `stop()`. The functions are exported for a watcher of your own:
+`keepConnection: true` (off by default) keeps one signed-in IMAP connection per account across checks, instead of a
+sign-in for each (a second or two on Gmail, every time). A check on it may take 20 seconds and a sync pass after it 30;
+past that, or on any failure, the connection is let go and the check is done the ordinary way, and a pass that missed
+its time makes the next passes wait ten minutes. A push that said where the new mail starts (IMAP) has the next check
+fetch only that mail, bodies included, instead of the page: stored, told to `onBody`, announced by `fresh` and `mail`
+as ever (`poll` then carries that mail only), and never a reason to drop a row. The log also says, through `log`, each
+push, a check that took over five seconds, and how soon after its arrival new mail was ready.
+
+Together: `sync` alone runs the IMAP pass on the check's own connection with no time limit, so a server that stops
+answering holds that account's checks; `keepConnection` alone gives the fast checks and no pass; a long-running app
+on IMAP wants both, which is what gives the pass its time limit. Exchange and JMAP are not affected by
+`keepConnection`.
+
+Nothing of it runs, writes or is emitted after `stop()`; `stop()` also lets every kept connection go. The functions are exported for a watcher of your own:
 `syncFolder(core, client, account, 'inbox' | 'sent', { allFlags })`, `reconcileCache(core, client, account, { dryRun })`
 and `reconcileSent(core, client, account)`.
 

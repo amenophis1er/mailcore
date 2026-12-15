@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   const gated = await mc.watch({ authGate: () => gate, onBody: (account, m) => console.log(account, m.authHeaders?.results.length) });
   gated.on('stream', ({ account, state, streaming }) => console.log(account, state, streaming === summarize({ [account]: { state } })));
   gated.on('mailchanged', (c) => console.log(c.account, 'gone' in c ? c.gone : c.changed, 'added' in c ? c.added + c.read + c.flagged : 0));
-  const synced = await mc.watch({ sync: true });
+  const synced = await mc.watch({ sync: true, keepConnection: true });
   synced.on('drafts', ({ account }) => console.log(account));
   const step = await syncFolder(mc, c, 'work', 'inbox', { allFlags: true, alive: () => true });
   const settled = await reconcileCache(mc, c, 'work', { dryRun: true });

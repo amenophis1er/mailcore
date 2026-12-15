@@ -173,16 +173,18 @@ function syncCore(t, provider) {
   t.after(() => { for (const w of watchers) w.stop(); core.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const inbox = folder({ account: 'work' });
   const sent = folder({ account: 'work', path: 'Sent' });
-  const s = { core, inbox, sent, calls: [], closed: [], listing: () => [], gate: null, hooks: null, logged: [] };
+  const s = { core, inbox, sent, calls: [], closed: [], listing: () => [], gate: null, hooks: null, logged: [], uses: 0, made: [], newSince: async () => null };
   const newest = (f) => [...f.messages.keys()].sort((a, b) => b - a).map(f.item);
-  core.withClient = async (name, fn) => {
+  const makeClient = () => {
     const c = {
+      backend: { asWatcher() { s.calls.push(['asWatcher']); }, lookAgain() { s.calls.push(['lookAgain']); } },
+      async newSince(from, o) { s.calls.push(['newSince', { from, ...o }]); return s.newSince(from, o); },
       async findInbox(o = {}) {
         s.calls.push(['findInbox', o]);
         // a whole listing (by its span) or a check's page
         return o.sinceIso ? newest(o.folder === 'sent' ? sent : inbox).slice(o.offset, o.offset + o.limit) : s.listing();
       },
-      async getMessage(id, o) { s.calls.push(['getMessage', id]); return { id, subject: 'x', body: 'b', bodyType: o.bodyType }; },
+      async getMessage(id, o) { s.calls.push(['getMessage', id]); if (s.bodyGate) { const g = s.bodyGate; s.bodyGate = null; await g(); } return { id, subject: 'x', body: 'b', bodyType: o.bodyType }; },
       async changesIn(which, o) {
         s.calls.push(['changesIn', which]);
         if (provider !== 'imap') return null;
@@ -192,8 +194,11 @@ function syncCore(t, provider) {
       async listByUids(which, uids) { return (which === 'sent' ? sent : inbox).client.listByUids(which, uids); },
       async close() { s.closed.push(c); c.onClose?.(); }
     };
-    return fn(c);
+    return c;
   };
+  // an ordinary use (signed in for it), and a client of its own (what a kept connection is made of)
+  core.withClient = async (name, fn) => { s.uses++; return fn(makeClient()); };
+  core.client = async () => { const c = makeClient(); s.made.push(c); return c; };
   core.stream = async (name, hooks) => { s.hooks = hooks; return { start() {}, stop() {} }; };
   s.watch = async (o) => { const w = await core.watch({ log: (m) => s.logged.push(m), ...o }); watchers.push(w); return w; };
   s.count = (method, test = () => true) => s.calls.filter(([m, o]) => m === method && test(o)).length;
@@ -385,3 +390,229 @@ for (const provider of ['imap', 'ews']) {
     w.stop();
   });
 }
+
+// --- the kept connection (keepConnection: true) ---------------------------------------
+
+test('keepConnection: one connection for the checks, looked through anew at each', async (t) => {
+  const s = syncCore(t, 'imap');
+  s.listing = () => [s.inbox.item(s.inbox.add())];
+  const w = await s.watch({ push: false, keepConnection: true });
+  t.after(() => w.stop());
+  await w.start();
+  await w.check('work');
+  await w.check('work');
+  assert.equal(s.made.length, 1, 'one connection made');
+  assert.equal(s.uses, 0, 'no ordinary sign-in');
+  assert.equal(s.count('asWatcher'), 1);
+  assert.equal(s.count('lookAgain'), 3);
+  assert.equal(s.count('findInbox'), 3);
+  w.stop();
+  await flush();
+  assert.deepEqual(s.closed, s.made, 'stop() lets it go');
+});
+
+test('keepConnection: a check past its deadline lets the connection go and is done the ordinary way; the next one keeps a new connection', async (t) => {
+  const s = syncCore(t, 'imap');
+  const a = s.inbox.add();
+  let hang = false;
+  s.listing = () => { if (hang) { hang = false; return new Promise(() => {}); } return [s.inbox.item(a)]; };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const w = await s.watch({ push: false, keepConnection: true });
+  t.after(() => w.stop());
+  await w.start();
+  hang = true;
+  const checked = w.check('work');
+  await flush();
+  t.mock.timers.tick(19_999);
+  await flush();
+  assert.equal(s.uses, 0, 'still waiting');
+  t.mock.timers.tick(1);
+  await checked;
+  assert.ok(s.logged.includes('[work] check on the kept connection failed (no answer in 20s): signing in again'));
+  assert.deepEqual(s.closed, [s.made[0]], 'the dead connection let go');
+  assert.equal(s.uses, 1, 'checked the ordinary way');
+  await w.check('work');
+  assert.equal(s.made.length, 2, 'a new connection kept');
+  assert.equal(s.uses, 1);
+});
+
+test('keepConnection with sync: a pass past its deadline lets the connection go, and passes wait ten minutes while checks go on', async (t) => {
+  const s = syncCore(t, 'imap');
+  s.inbox.add();
+  const w = await s.watch({ push: false, sync: true, keepConnection: true, pollSeconds: 3600 });
+  t.after(() => w.stop());
+  await w.start();
+  await until(() => s.core.cache.getMeta('sync:work:inbox') && s.core.cache.getMeta('sync:work:sent'));
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const differences = () => s.calls.filter(([m, which]) => m === 'changesIn' && which === 'inbox').length;
+  s.gate = () => new Promise(() => {}); // the server stops answering the difference
+  const checked = w.check('work');
+  await flush();
+  const asked = differences();
+  t.mock.timers.tick(STEP_MS);
+  await checked;
+  assert.ok(s.logged.includes('[work] the cache was not brought in step (no answer in 30s): trying again in ten minutes'));
+  assert.ok(s.closed.includes(s.made[0]), 'the connection let go');
+  const listings = s.count('findInbox', (o) => !o.sinceIso);
+  await w.check('work');
+  t.mock.timers.tick(9 * 60e3);
+  await w.check('work');
+  assert.equal(s.count('findInbox', (o) => !o.sinceIso), listings + 2, 'the checks go on');
+  assert.equal(differences(), asked, 'no pass for ten minutes');
+  t.mock.timers.tick(60e3 + 1);
+  await w.check('work');
+  assert.equal(differences(), asked + 1, 'then passes again');
+  w.stop();
+});
+const STEP_MS = 30_000;
+
+test('keepConnection: a push that says where the new mail starts has the check fetch only that, whole: stored, told, announced, nothing dropped', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox, core } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  const told = [];
+  const w = await s.watch({ keepConnection: true, onBody: (account, m) => { told.push([account, m.id]); } });
+  t.after(() => w.stop());
+  const heard = [];
+  for (const e of ['fresh', 'mail']) w.on(e, ({ items }) => heard.push([e, items.map((i) => i.id)]));
+  await w.start();
+  const b = inbox.add();
+  s.newSince = async () => [{ ...inbox.item(b), body: 'the text', html: '<p>the text</p>' }];
+  const listings = s.count('findInbox');
+  s.hooks.onNewMail('asked', b);
+  await until(() => heard.length === 2);
+  assert.deepEqual(s.calls.filter(([m]) => m === 'newSince').map(([, o]) => o), [{ from: b, bodies: true }]);
+  assert.equal(s.count('findInbox'), listings, 'no listing of the page');
+  assert.equal(s.count('getMessage'), 0, 'no body asked for apart');
+  assert.deepEqual(heard, [['fresh', [inbox.item(b).id]], ['mail', [inbox.item(b).id]]]);
+  assert.deepEqual(told, [['work', inbox.item(b).id]]);
+  const stored = core.cache.getCached(inbox.item(b).id, { bodyType: 'HTML' });
+  assert.equal(stored.body, '<p>the text</p>');
+  assert.deepEqual(core.cache.idsOf('work').sort(), [a, b].map((u) => inbox.item(u).id).sort(), 'nothing dropped');
+  assert.ok(s.logged.includes('[work] [stream] new mail (asked)'));
+  assert.ok(s.logged.some((m) => /^\[work\] 1 new, ready .* \(fetched whole in \d+ ms\)$/.test(m)));
+  // the starting point is used once
+  await w.check('work');
+  assert.equal(s.count('newSince'), 1);
+  w.stop();
+});
+
+test('keepConnection: newSince failing: the check is done the ordinary way, by the page', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  const w = await s.watch({ keepConnection: true });
+  t.after(() => w.stop());
+  const mail = [];
+  w.on('mail', ({ items }) => mail.push(...items.map((i) => i.id)));
+  await w.start();
+  const b = inbox.add();
+  s.listing = () => [inbox.item(b), inbox.item(a)];
+  s.newSince = async () => { throw new Error('connection reset'); };
+  s.hooks.onNewMail('asked', b);
+  await until(() => mail.length);
+  assert.deepEqual(mail, [inbox.item(b).id]);
+  assert.equal(s.uses, 1, 'the ordinary way');
+  assert.ok(s.logged.includes('[work] check on the kept connection failed (connection reset): signing in again'));
+  w.stop();
+});
+
+test('keepConnection: a push during a check is not lost: the next check fetches from where it said', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  const w = await s.watch({ keepConnection: true });
+  t.after(() => w.stop());
+  await w.start();
+  const listed = deferred();
+  const release = deferred();
+  s.listing = () => { listed.resolve(); return release.promise.then(() => [inbox.item(a)]); };
+  const checked = w.check('work');
+  await listed.promise;
+  const b = inbox.add();
+  s.newSince = async () => [inbox.item(b)];
+  s.hooks.onNewMail('asked', b);
+  release.resolve();
+  await checked;
+  await until(() => s.count('newSince'));
+  assert.deepEqual(s.calls.find(([m]) => m === 'newSince')[1].from, b);
+  w.stop();
+});
+
+test('keepConnection: stop() during a check on the kept connection: let go, the deadline ends with it, nothing written or reconnected', { timeout: 5000 }, async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox, core } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const w = await s.watch({ push: false, keepConnection: true });
+  t.after(() => w.stop());
+  const failures = [];
+  w.on('failure', (f) => failures.push(f));
+  await w.start();
+  const release = deferred();
+  const b = inbox.add();
+  s.listing = () => release.promise.then(() => [inbox.item(b), inbox.item(a)]);
+  const checked = w.check('work');
+  await flush();
+  w.stop();
+  await checked; // (the deadline ended with stop(): the check does not wait 20 s)
+  assert.deepEqual(s.closed, [s.made[0]], 'the kept connection let go');
+  release.resolve();
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(s.made.length, 1, 'no new connection');
+  assert.equal(s.uses, 0, 'no ordinary check either');
+  assert.deepEqual(core.cache.idsOf('work'), [inbox.item(a).id], 'nothing written');
+  assert.deepEqual(failures, []);
+  assert.ok(!s.logged.some((m) => /kept connection failed/.test(m)));
+});
+
+test('without keepConnection (the default): no kept connection, and a push with a starting point still lists the page', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  const w = await s.watch({});
+  t.after(() => w.stop());
+  await w.start();
+  const b = inbox.add();
+  s.listing = () => [inbox.item(b), inbox.item(a)];
+  const listings = s.count('findInbox');
+  s.hooks.onNewMail('asked', b);
+  await until(() => s.count('findInbox') > listings);
+  await w.check('work');
+  assert.equal(s.made.length, 0);
+  assert.equal(s.count('newSince'), 0);
+  assert.equal(s.count('lookAgain'), 0);
+  assert.ok(s.uses >= 3);
+  assert.ok(!s.logged.some((m) => /\[stream\] new mail|ready .* after arrival/.test(m)), 'the log as before');
+  w.stop();
+});
+
+test('keepConnection: stop() while a text body is fetched: the HTML is not asked for, on a connection let go', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { inbox } = s;
+  const a = inbox.add();
+  s.listing = () => [inbox.item(a)];
+  const w = await s.watch({ push: false, keepConnection: true });
+  t.after(() => w.stop());
+  await w.start();
+  const b = inbox.add();
+  s.listing = () => [inbox.item(b), inbox.item(a)];
+  const asked = deferred();
+  const release = deferred();
+  s.bodyGate = () => { asked.resolve(); return release.promise; };
+  const checked = w.check('work');
+  await asked.promise;
+  const calls = s.calls.length;
+  w.stop();
+  release.resolve();
+  await checked;
+  await flush();
+  assert.deepEqual(s.calls.slice(calls), [], 'no further call on the client');
+  assert.deepEqual(s.closed, [s.made[0]], 'the kept connection let go');
+});

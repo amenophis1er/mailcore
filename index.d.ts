@@ -631,9 +631,15 @@ export interface MailWatchOptions {
    * Keep the cache in step with the server beyond what a check lists (with the cache on); default false. IMAP: after
    * each check, the difference since the last look (a push cuts it short). Whole listings, a few seconds after the
    * first check and then every 15 minutes (IMAP: only with no difference to take, or once a day). And `drafts` events,
-   * which depend on `sync` alone (also with the cache off).
+   * which depend on `sync` alone (also with the cache off). On IMAP the pass has no time limit unless `keepConnection` is on too.
    */
   sync?: boolean;
+  /**
+   * IMAP: one signed-in connection per account kept across checks; default false. A check on it may take 20 s, a sync
+   * pass after it 30 s (missed: passes wait ten minutes); on any failure it is let go and the check is done the
+   * ordinary way. A push that said where the new mail starts has the next check fetch only that mail, whole.
+   */
+  keepConnection?: boolean;
   calendarSnapshot?: (account: string) => StateStore;
   /** One gate per account, shared by its poll, stream and calendar watcher. */
   authGate?: (account: string) => AuthGate | null | undefined;
