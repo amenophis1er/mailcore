@@ -13,7 +13,7 @@
 //   'baseline'  { account, count }       first poll of an account
 //   'poll'      { account, items }       every successful poll (all items listed)
 //   'failure'   { account, error, failures }   a poll failed (failures in a row)
-//   'stream'    { account, state }       push state: connected | reconnecting | off
+//   'stream'    { account, state, streaming }   push state: connected | reconnecting | off; streaming: summarize() of all
 //   'calendar'  { account, changes }     calendar changes (with calendar: true), see calendar-watch.js
 //   'reminder'  { account, minutes, …event }
 //
@@ -50,6 +50,23 @@ export function seenWith(known, listed, max = SEEN_MAX) {
   return all.length > max ? all.slice(all.length - max) : all;
 }
 
+/** Push across the accounts, in one word (what a status line says): 'connected' when every stream is, 'reconnecting' when one is finding its way back, else 'off' (no stream at all included). */
+export function summarize(streams) {
+  const states = Object.values(streams || {}).map((s) => s.state);
+  if (states.length && states.every((s) => s === 'connected')) return 'connected';
+  if (states.some((s) => s === 'reconnecting')) return 'reconnecting';
+  return 'off';
+}
+
+/**
+ * The state as a run starts: the push states of the run before are let go. They say nothing of this one, and may
+ * name an account removed since: one left "reconnecting" there held the whole line at reconnecting for good, every
+ * account connected or not. Each stream says its own as it starts.
+ */
+export function withoutStreams(state) {
+  return { ...state, streams: {}, streaming: 'off', streamingAt: Date.now() };
+}
+
 export class MailWatch extends EventEmitter {
   /**
    * @param {import('./core.js').Mailcore} core
@@ -80,6 +97,8 @@ export class MailWatch extends EventEmitter {
 
   // IMAP, per account: where a push said new mail starts (the first new UID), kept for a check that fetches only that
   #newFrom = new Map();
+  // the push states this watcher last saw, for a stream event when the state cannot be read
+  #streams = {};
 
   #alive(gen) { return this.started && this.gen === gen; }
   #state() { return this.core.state.load() ?? {}; }
@@ -91,6 +110,9 @@ export class MailWatch extends EventEmitter {
     const gen = ++this.gen;
     const core = this.core;
     const names = this.names || core.accountNames();
+    // (the run before left its push states behind: let go before a stream says its own)
+    this.#streams = {};
+    try { core.state.save(withoutStreams(this.#state())); } catch (e) { this.log('push states not reset: ' + e.message); }
 
     const cached = this.useCache ? core.cache.cachedAccounts() : [];
     if (cached.length) {
@@ -215,11 +237,15 @@ export class MailWatch extends EventEmitter {
         authGate,
         onState: (s) => {
           if (!this.#alive(gen)) return;
-          try {
-            const state = this.#state();
-            core.state.save({ ...state, streams: { ...(state.streams || {}), [name]: { state: s, at: Date.now() } } });
-          } catch {}
-          this.emit('stream', { account: name, state: s });
+          // a state that cannot be read is not saved over (it holds the seen lists): the event says what is known
+          let state = null;
+          try { state = this.#state(); } catch {}
+          const at = Date.now();
+          const streams = { ...(state ? state.streams || {} : this.#streams), [name]: { state: s, at } };
+          this.#streams = streams;
+          const streaming = summarize(streams);
+          if (state) { try { core.state.save({ ...state, streams, streaming, streamingAt: at }); } catch {} }
+          this.emit('stream', { account: name, state: s, streaming });
         },
         log: (m) => this.log(`[${name}] [stream] ` + m)
       });

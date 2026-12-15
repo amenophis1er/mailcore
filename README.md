@@ -245,6 +245,12 @@ purpose: a mail delivered to two of your accounts emits one `mail` event, from w
 about a conversation rather than an alert, such as ending a snooze. With no account, `start()` resolves at once:
 it only prunes what a cache still holds, and says so in the log.
 
+Each stream's state goes to the `state` store as it changes: `streams[account]` (`{ state, at }`), and across
+the accounts `streaming`, one word from `summarize(streams)` (`connected` when every stream is, `reconnecting` while
+one finds its way back, else `off`, none at all included), with `streamingAt`. The `stream` event carries the same
+word. `start()` first lets the previous run's push states go: they say nothing of this one, and one left by an
+account removed since would hold the word at `reconnecting` for good. `stop()` writes nothing.
+
 A push checks at once when IMAP's own look found the mail (`onNewMail('asked')`), and after 500 ms when the
 server told of it, so the item can settle.
 

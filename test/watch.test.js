@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMailcore, watchCalendar } from '../src/index.js';
-import { seenWith } from '../src/watch.js';
+import { seenWith, summarize, withoutStreams } from '../src/watch.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
@@ -40,7 +40,8 @@ test('stop() during the first poll installs nothing afterwards', async () => {
   assert.equal(w.timers.length, 0, 'no poll interval');
   assert.equal(w.streams.length, 0, 'no stream');
   assert.equal(calls.streamStarted, 0);
-  assert.equal(saves.length, 0, 'the stale poll saved no state');
+  assert.equal(saves.length, 1, 'the stale poll saved no state (only start() reset the push states)');
+  assert.deepEqual(saves[0].streams, {});
 });
 
 test('a stream that connects after stop() is never started', async () => {
@@ -300,4 +301,106 @@ test('stop() while a body\'s hook is pending: no further body is stored or told'
   await checked;
   assert.deepEqual(bodies, ['work:3']);
   assert.deepEqual(told, ['work:3']);
+});
+
+test('push in one word: an account removed since the last run does not hold it at reconnecting', () => {
+  const at = Date.now();
+  // as a run left it: every account of today connected, and one removed days ago, last seen reconnecting
+  const left = { seenIds: ['a:1'], lastPollAt: at, streaming: 'reconnecting', streams: { home: { state: 'connected', at }, gone: { state: 'reconnecting', at: at - 5 * 86400e3 } } };
+  assert.equal(summarize(left.streams), 'reconnecting');
+  // the run starting lets those states go, and keeps the rest of what it knew
+  const started = withoutStreams(left);
+  assert.deepEqual(started.streams, {});
+  assert.equal(started.streaming, 'off');
+  assert.deepEqual(started.seenIds, ['a:1']);
+  assert.equal(started.lastPollAt, at);
+  // then each stream says its own: connected when all that spoke are, reconnecting while one is on its way back
+  assert.equal(summarize({}), 'off'); // (none yet: not "connected")
+  assert.equal(summarize(undefined), 'off');
+  assert.equal(summarize({ home: { state: 'connected' } }), 'connected');
+  assert.equal(summarize({ home: { state: 'connected' }, work: { state: 'reconnecting' } }), 'reconnecting');
+  assert.equal(summarize({ home: { state: 'connected' }, work: { state: 'off' } }), 'off');
+});
+
+test('start() lets the push states of the run before go and keeps the rest; also with no account', async () => {
+  for (const accounts of [undefined, {}]) {
+    const kept = keptState();
+    kept.save({ seenIds: ['work:1'], lastPollAt: 1, streaming: 'reconnecting', streamingAt: 1, streams: { gone: { state: 'reconnecting', at: 1 } } });
+    const { mc } = fakeCore({ state: kept, accounts });
+    const w = await mc.watch({ cache: false, push: false });
+    await w.start();
+    const st = kept.load();
+    assert.deepEqual(st.streams, {});
+    assert.equal(st.streaming, 'off');
+    assert.ok(st.streamingAt > 1);
+    assert.ok(st.seenIds.includes('work:1'));
+    w.stop();
+  }
+});
+
+test('a stream state change writes streams, streaming and streamingAt in one save, and the stream event carries the summary', async () => {
+  const accounts = {
+    work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false } },
+    home: { provider: 'ews', host: 'https://y', email: 'me@y', calendar: { watch: false } }
+  };
+  const saves = [];
+  let saved = null;
+  const { mc } = fakeCore({ accounts, state: { load: () => (saved ? structuredClone(saved) : null), save: (o) => { saved = o; saves.push(o); } } });
+  const hooks = {};
+  mc.stream = async (name, h) => { hooks[name] = h; return { start() {}, stop() {} }; };
+  const w = await mc.watch({ cache: false });
+  const heard = [];
+  w.on('stream', (e) => heard.push(e));
+  await w.start();
+  const n = saves.length;
+  hooks.work.onState('connected');
+  assert.equal(saves.length, n + 1, 'one save');
+  const one = saves.at(-1);
+  assert.deepEqual(Object.keys(one.streams), ['work']);
+  assert.equal(one.streams.work.state, 'connected');
+  assert.equal(one.streaming, 'connected');
+  assert.equal(one.streamingAt, one.streams.work.at);
+  assert.ok(one.seenIds.length, 'what the polls saved is kept');
+  hooks.home.onState('connected');
+  assert.equal(saved.streaming, 'connected', 'both connected');
+  hooks.home.onState('reconnecting');
+  assert.equal(saved.streaming, 'reconnecting', 'one reconnecting');
+  hooks.work.onState('off');
+  hooks.home.onState('off');
+  assert.equal(saved.streaming, 'off', 'none');
+  assert.deepEqual(heard.map((e) => [e.account, e.state, e.streaming]), [
+    ['work', 'connected', 'connected'], ['home', 'connected', 'connected'], ['home', 'reconnecting', 'reconnecting'],
+    ['work', 'off', 'reconnecting'], ['home', 'off', 'off']
+  ]);
+  // stopped: a late stream callback writes nothing
+  w.stop();
+  const after = saves.length;
+  hooks.work.onState('connected');
+  assert.equal(saves.length, after);
+  assert.equal(saved.streaming, 'off');
+});
+
+test('a state that cannot be read at a stream change is not saved over; the event still comes', async () => {
+  const saves = [];
+  let saved = null;
+  let failLoad = false;
+  const { mc } = fakeCore({ state: { load: () => { if (failLoad) { failLoad = false; throw new Error('unreadable'); } return saved ? structuredClone(saved) : null; }, save: (o) => { saved = o; saves.push(o); } } });
+  let hooks;
+  mc.stream = async (name, h) => { hooks = h; return { start() {}, stop() {} }; };
+  const w = await mc.watch({ cache: false });
+  const heard = [];
+  w.on('stream', (e) => heard.push([e.account, e.state, e.streaming]));
+  await w.start();
+  const n = saves.length;
+  failLoad = true;
+  hooks.onState('connected');
+  assert.equal(saves.length, n, 'nothing saved');
+  assert.deepEqual(heard, [['work', 'connected', 'connected']]);
+  hooks.onState('reconnecting');
+  assert.equal(saves.length, n + 1);
+  assert.equal(saved.streaming, 'reconnecting');
+  assert.equal(saved.streams.work.state, 'reconnecting');
+  assert.deepEqual(saved.seenIds, ['work:1'], 'the other keys are kept');
+  assert.ok(saved.baselinedAccounts.work);
+  w.stop();
 });

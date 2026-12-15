@@ -159,7 +159,7 @@ export interface MailcoreOptions {
   dataDir?: string | null;
   /** No key, no cache. */
   cacheKey?: CacheKey | null;
-  /** Watcher state (seen ids, baselines, lastPollAt, stream states); default <dataDir>/state.json. */
+  /** Watcher state (seen ids, baselines, lastPollAt, stream states: streams[account] = { state, at }, streaming = summarize(streams), streamingAt); default <dataDir>/state.json. Its stream states are reset at each start(). */
   state?: StateStore;
   /** IANA zone for all-day events and free slots; default: this machine's. */
   timeZone?: Lazy<string | null | undefined>;
@@ -642,10 +642,14 @@ export interface MailWatchEvents {
   baseline: [{ account: string; count: number }];
   poll: [{ account: string; items: ListItem[] }];
   failure: [{ account: string; error: Error; failures: number }];
-  stream: [{ account: string; state: 'connected' | 'reconnecting' | 'off' | string }];
+  /** streaming: push across all the accounts in one word (summarize()), as saved in the state. */
+  stream: [{ account: string; state: 'connected' | 'reconnecting' | 'off' | string; streaming: 'connected' | 'reconnecting' | 'off' }];
   calendar: [{ account: string; changes: CalendarChange[] }];
   reminder: [Reminder];
 }
+
+/** Push across the accounts, in one word: 'connected' when every stream is, 'reconnecting' when one is finding its way back, else 'off' (none at all included). */
+export function summarize(streams: Record<string, { state: string }> | null | undefined): 'connected' | 'reconnecting' | 'off';
 
 export class MailWatch extends EventEmitter<MailWatchEvents> {
   constructor(core: Mailcore, opts?: MailWatchOptions);
