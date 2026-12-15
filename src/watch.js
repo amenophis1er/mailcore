@@ -8,6 +8,7 @@
 //   w.start();
 //
 // Events:
+//   'fresh'     { account, items }       all new mail of a poll, read or not (after the baseline, before 'mail')
 //   'mail'      { account, items }       new, unread mail (after the first poll, which only sets the baseline)
 //   'baseline'  { account, count }       first poll of an account
 //   'poll'      { account, items }       every successful poll (all items listed)
@@ -23,12 +24,19 @@
 // sign-in the server rejects is not retried at every poll (which can lock
 // the account out). While blocked() the account is not polled, its stream
 // does not reconnect and its calendar is not refreshed.
+//
+// onBody (optional): (account, message) => void, told of each body the
+// watcher fetched and stored in the cache (the message as fetched: its
+// authHeaders among the rest). A hook that throws is logged, nothing more.
 
 import { EventEmitter } from 'node:events';
 import { calendarProvider, hasMail } from './accounts.js';
 import { isAuthError } from './client.js';
 
 const SEEN_MAX = 4000;
+/** How long a check waits for an onBody hook before it goes on without it. */
+const ON_BODY_MS = 5000;
+const LATE = Symbol('late');
 
 /**
  * What is known as seen (a Set, oldest first), with what a check just listed moved to its end; the newest `max`
@@ -45,9 +53,9 @@ export function seenWith(known, listed, max = SEEN_MAX) {
 export class MailWatch extends EventEmitter {
   /**
    * @param {import('./core.js').Mailcore} core
-   * @param {{ accounts?: string[], pollSeconds?: number, push?: boolean, calendar?: boolean, cache?: boolean, log?: Function, calendarSnapshot?: (account: string) => { load(): any, save(o: any): void }, authGate?: (account: string) => { blocked(): boolean, ok(): void, failed(e: Error): void } }} [o]
+   * @param {{ accounts?: string[], pollSeconds?: number, push?: boolean, calendar?: boolean, cache?: boolean, log?: Function, calendarSnapshot?: (account: string) => { load(): any, save(o: any): void }, authGate?: (account: string) => { blocked(): boolean, ok(): void, failed(e: Error): void }, onBody?: (account: string, message: any) => any }} [o]
    */
-  constructor(core, { accounts, pollSeconds, push = true, calendar = true, cache = true, log, calendarSnapshot, authGate } = {}) {
+  constructor(core, { accounts, pollSeconds, push = true, calendar = true, cache = true, log, calendarSnapshot, authGate, onBody } = {}) {
     super();
     this.core = core;
     this.names = accounts || null;
@@ -58,6 +66,7 @@ export class MailWatch extends EventEmitter {
     this.log = log || core.log;
     this.calendarSnapshot = calendarSnapshot;
     this.authGate = authGate;
+    this.onBody = onBody;
     this.timers = [];
     this.timeouts = new Set();
     this.streams = [];
@@ -69,17 +78,19 @@ export class MailWatch extends EventEmitter {
     this.gen = 0;
   }
 
+  // IMAP, per account: where a push said new mail starts (the first new UID), kept for a check that fetches only that
+  #newFrom = new Map();
+
   #alive(gen) { return this.started && this.gen === gen; }
   #state() { return this.core.state.load() ?? {}; }
 
-  /** Start every account; resolves once each account's first poll ran. */
+  /** Start every account; resolves once each account's first poll ran (at once with no account). */
   async start() {
     if (this.started) return this;
     this.started = true;
     const gen = ++this.gen;
     const core = this.core;
     const names = this.names || core.accountNames();
-    if (names.length === 0) throw new Error('no accounts to watch');
 
     const cached = this.useCache ? core.cache.cachedAccounts() : [];
     if (cached.length) {
@@ -99,6 +110,7 @@ export class MailWatch extends EventEmitter {
         if (removed) this.log(`cache: ${removed} rows of accounts no longer cached removed`);
       } catch (e) { this.log('cache prune failed: ' + e.message); }
     }
+    if (names.length === 0) { this.log('no accounts to watch'); return this; }
     await Promise.all(names.map((n) => this.#watchAccount(core.account(n), gen)));
     return this;
   }
@@ -111,6 +123,7 @@ export class MailWatch extends EventEmitter {
     for (const t of this.timeouts) clearTimeout(t);
     this.timeouts.clear();
     this.ticks.clear();
+    this.#newFrom.clear();
     for (const s of this.streams) { try { s.stop?.(); } catch {} }
     this.streams = [];
     for (const c of this.calendars.values()) c.stop();
@@ -191,7 +204,13 @@ export class MailWatch extends EventEmitter {
     if (!mail || !this.push || acct.streaming === false) return;
     try {
       const stream = await core.stream(name, {
-        onNewMail: () => this.#later(gen, tick, 500), // small delay lets the item settle
+        // how: 'told' by the server's push, or 'asked' (IMAP's own look). What was asked for is there already;
+        // what the server tells of gets a moment to settle. from (IMAP): the first new UID, when known
+        onNewMail: (how = 'told', from = null) => {
+          if (!this.#alive(gen)) return;
+          if (from != null) this.#newFrom.set(name, this.#newFrom.has(name) ? Math.min(this.#newFrom.get(name), from) : from);
+          this.#later(gen, tick, how === 'asked' ? 0 : 500);
+        },
         onCalendarChange: calendar ? () => calendar.refresh() : undefined,
         authGate,
         onState: (s) => {
@@ -224,7 +243,7 @@ export class MailWatch extends EventEmitter {
     if (caching) {
       try {
         const newIds = core.cache.upsertItems(account, items);
-        if (acct.cache.bodies !== false && !backfill) await this.#cacheBodies(client, account, items.filter((i) => newIds.includes(i.id)));
+        if (acct.cache.bodies !== false && !backfill) await this.#cacheBodies(client, account, items.filter((i) => newIds.includes(i.id)), gen);
       } catch (e) {
         this.log(`[${account}] cache write failed: ${e.message}`);
       }
@@ -255,23 +274,42 @@ export class MailWatch extends EventEmitter {
       this.emit('baseline', { account, count: items.length });
       return;
     }
+    if (fresh.length) this.emit('fresh', { account, items: fresh });
     const unread = fresh.filter((i) => !i.isRead);
     if (unread.length) this.emit('mail', { account, items: unread });
   }
 
   // Fetch and store the text + HTML bodies of newly seen mail (two calls per
   // mail; new-mail volume is low). Failures only cost the cached body.
-  async #cacheBodies(client, account, items) {
+  // Stopped meanwhile: the loop ends, nothing more is stored or told.
+  async #cacheBodies(client, account, items, gen) {
     for (const item of items.slice(0, 10)) {
+      if (!this.#alive(gen)) return;
       try {
         const text = await client.getMessage(item.id, { bodyType: 'Text' });
         let html = null;
         try { html = await client.getMessage(item.id, { bodyType: 'HTML' }); } catch {}
+        if (!this.#alive(gen)) return;
         // '': no HTML in this mail; null: it could not be asked
         this.core.cache.upsertBody(account, text, { text: text.body, html: html ? (html.bodyType === 'HTML' ? html.body : '') : null });
+        if (this.onBody) await this.#told(account, text, item.subject);
       } catch (e) {
         this.log(`[${account}] body cache failed for ${item.subject}: ${e.message}`);
       }
+    }
+  }
+
+  // The onBody hook, waited for at most ON_BODY_MS: one that never settles must not hold the account's checks for
+  // good. (Its timer is unref'd, not one of this.timeouts: stop() clearing it would leave the check waiting forever.)
+  async #told(account, message, subject) {
+    let timer;
+    const late = new Promise((r) => { timer = setTimeout(() => r(LATE), ON_BODY_MS); timer.unref?.(); });
+    try {
+      if (await Promise.race([Promise.resolve().then(() => this.onBody(account, message)), late]) === LATE) this.log(`[${account}] onBody took too long for ${subject}`);
+    } catch (e) {
+      this.log(`[${account}] onBody failed for ${subject}: ${e?.message || e}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

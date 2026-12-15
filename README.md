@@ -198,7 +198,7 @@ Ids are `"<account>:<id>"` everywhere, so any id routes back to its account.
 | `people(q, { accounts?, limit? })` | people of the cached mail (senders and fellow recipients, newsletters and robots out) |
 | `client(name)`, `withClient(account, fn)` | an `AccountClient` for anything else, with the auth-retry policy |
 | `calendar.*` | `calendarAccounts listCalendars listEvents listAllEvents readEvent createEvent updateEvent deleteEvent respondToEvent freeBusy findFreeSlots resolveCalendar` |
-| `watch(opts)` → `MailWatch` | polling + push per account; events `mail baseline poll failure stream calendar reminder` |
+| `watch(opts)` → `MailWatch` | polling + push per account; events `fresh mail baseline poll failure stream calendar reminder` |
 | `watchCalendar(account, opts)` | one calendar's changes and reminders |
 | `stream(name, hooks)` | the raw push stream of one account |
 | `cache.*` | `cachedAccounts cacheUsable findCached getCached cacheStats prune clearCache`, and for a watcher of its own `upsertItems dropUnlisted reconcile noteSent applyChanges getMeta setMeta idsOf threadCounts snippets texts people …` |
@@ -230,6 +230,7 @@ inbox with nothing recent still lists.
 ```js
 const w = await mc.watch({ pollSeconds: 30 });
 w.on('mail', ({ account, items }) => { /* new unread mail of one poll */ });
+w.on('fresh', ({ account, items }) => { /* all new mail of one poll, read or not: emitted just before 'mail' */ });
 w.on('calendar', ({ account, changes }) => { /* created / updated / cancelled / deleted, `loud` for invitations */ });
 w.on('reminder', (event) => { /* remindMinutes before start */ });
 await w.start();
@@ -240,10 +241,20 @@ event source. The first poll of an account sets a baseline and reports nothing. 
 (so a mail moved out of the inbox and back is not new), live in the `state` store (default
 `<dataDir>/state.json`), so a restart does not re-announce mail. The Message-IDs are shared by all accounts on
 purpose: a mail delivered to two of your accounts emits one `mail` event, from whichever account polls first.
+`fresh` is the same new mail, read included (mail read in another client before the poll saw it), for what is
+about a conversation rather than an alert, such as ending a snooze. With no account, `start()` resolves at once:
+it only prunes what a cache still holds, and says so in the log.
+
+A push checks at once when IMAP's own look found the mail (`onNewMail('asked')`), and after 500 ms when the
+server told of it, so the item can settle.
 
 `authGate: (account) => ({ blocked(), ok(), failed(err) })` lets the caller pause an account whose sign-in is
 rejected: its poll, push stream and calendar refresh all wait while `blocked()`, and each tells the gate how
-sign-in went.
+sign-in went. The gate is built per account, so what it tells the user (where to fix the password) is the caller's.
+
+`onBody: (account, message) => {}` is told of each body the watcher fetched and stored in the cache, the message
+as fetched (its `authHeaders` among the rest), for what an app keeps of a new mail's sender. A hook that throws or
+rejects is logged; the check goes on.
 
 ## MCP tools (`@amenophis1er/mailcore/tools`)
 

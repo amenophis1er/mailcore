@@ -630,10 +630,14 @@ export interface MailWatchOptions {
   calendarSnapshot?: (account: string) => StateStore;
   /** One gate per account, shared by its poll, stream and calendar watcher. */
   authGate?: (account: string) => AuthGate | null | undefined;
+  /** Told of each body the watcher fetched and stored in the cache (with its authHeaders where the backend has them). A throw or rejection is logged. */
+  onBody?: (account: string, message: Message) => void | Promise<void>;
   log?: (message: string) => void;
 }
 
 export interface MailWatchEvents {
+  /** All new mail of a poll, read or not; before `mail`, and not on the baseline poll. */
+  fresh: [{ account: string; items: ListItem[] }];
   mail: [{ account: string; items: ListItem[] }];
   baseline: [{ account: string; count: number }];
   poll: [{ account: string; items: ListItem[] }];
@@ -645,7 +649,7 @@ export interface MailWatchEvents {
 
 export class MailWatch extends EventEmitter<MailWatchEvents> {
   constructor(core: Mailcore, opts?: MailWatchOptions);
-  /** Resolves once each account's first poll ran. */
+  /** Resolves once each account's first poll ran; at once when there is no account. */
   start(): Promise<this>;
   stop(): void;
   /** Poll one account now. */

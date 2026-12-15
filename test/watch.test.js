@@ -159,3 +159,145 @@ test('what is seen: mail a check still lists is not what a busier account pushes
   // under the cap, nothing goes
   assert.deepEqual(seenWith(new Set(['a']), ['b']), ['a', 'b']);
 });
+
+/** A state store that keeps what it is given, so a second poll is past the baseline. */
+const keptState = () => { let saved = null; return { load: () => (saved ? structuredClone(saved) : null), save: (o) => { saved = o; } }; };
+
+test('fresh holds every new mail of a poll, read or not, and comes before mail; not on the baseline poll', async () => {
+  const { mc, setInbox } = fakeCore({ state: keptState() });
+  setInbox(async () => [{ id: 'work:1', subject: 'old', isRead: false }]);
+  const w = await mc.watch({ cache: false, push: false });
+  const heard = [];
+  w.on('fresh', ({ account, items }) => heard.push(['fresh', account, items.map((i) => i.id)]));
+  w.on('mail', ({ account, items }) => heard.push(['mail', account, items.map((i) => i.id)]));
+  await w.start();
+  assert.deepEqual(heard, [], 'the baseline poll emits neither');
+  setInbox(async () => [{ id: 'work:3', subject: 'unread', isRead: false }, { id: 'work:2', subject: 'read', isRead: true }, { id: 'work:1', subject: 'old', isRead: false }]);
+  await w.check('work');
+  assert.deepEqual(heard, [['fresh', 'work', ['work:3', 'work:2']], ['mail', 'work', ['work:3']]]);
+  // only read new mail: fresh, and no mail
+  heard.length = 0;
+  setInbox(async () => [{ id: 'work:4', subject: 'read', isRead: true }]);
+  await w.check('work');
+  assert.deepEqual(heard, [['fresh', 'work', ['work:4']]]);
+  // nothing new: neither
+  heard.length = 0;
+  await w.check('work');
+  assert.deepEqual(heard, []);
+  w.stop();
+});
+
+/** A cache that takes every write and holds nothing (no database): what the watcher's body fetch needs. */
+function fakeCache(mc) {
+  const bodies = [];
+  Object.assign(mc.cache, {
+    cachedAccounts: () => ['work'],
+    openCache: () => ({}),
+    prune: () => 0,
+    upsertItems: (account, items) => items.map((i) => i.id),
+    upsertBody: (account, msg) => bodies.push(msg.id)
+  });
+  return bodies;
+}
+
+test('onBody is told of each body stored; one that throws or rejects does not fail the check', async () => {
+  const accounts = { work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false }, cache: {} } };
+  const { mc, setInbox } = fakeCore({ state: keptState(), accounts });
+  const bodies = fakeCache(mc);
+  const told = [];
+  const logged = [];
+  let n = 0;
+  const w = await mc.watch({ push: false, log: (m) => logged.push(m), onBody: (account, m) => {
+    told.push([account, m.id]);
+    if (++n === 1) throw new Error('boom');
+    return Promise.reject(new Error('later'));
+  } });
+  const failures = [];
+  const mail = [];
+  w.on('failure', (f) => failures.push(f));
+  w.on('mail', ({ items }) => mail.push(...items.map((i) => i.id)));
+  await w.start(); // the baseline backfills headers only: no body
+  assert.deepEqual(told, []);
+  setInbox(async () => [{ id: 'work:3', subject: 'b', isRead: false }, { id: 'work:2', subject: 'a', isRead: false }]);
+  await w.check('work');
+  assert.deepEqual(told, [['work', 'work:3'], ['work', 'work:2']]);
+  assert.deepEqual(bodies, ['work:3', 'work:2'], 'both bodies stored all the same');
+  assert.deepEqual(mail, ['work:3', 'work:2']);
+  assert.deepEqual(failures, []);
+  assert.equal(logged.filter((m) => /onBody failed/.test(m)).length, 2);
+  w.stop();
+});
+
+test('a push checks at once when IMAP asked, after 500 ms when the server told', async () => {
+  const { mc, calls } = fakeCore();
+  const w = await mc.watch({ cache: false });
+  await w.start();
+  const before = calls.findInbox;
+  calls.hooks.onNewMail('asked', 42);
+  await tick(20);
+  assert.equal(calls.findInbox, before + 1, 'asked: checked at once');
+  calls.hooks.onNewMail('told');
+  await tick(250);
+  assert.equal(calls.findInbox, before + 1, 'told: not yet');
+  await tick(400);
+  assert.equal(calls.findInbox, before + 2, 'told: checked after 500 ms');
+  w.stop();
+});
+
+test('start() with no account resolves, prunes what a cache holds, and stop() is safe after it', async () => {
+  const { mc } = fakeCore({ accounts: {} });
+  let pruned = 0;
+  Object.assign(mc.cache, { cachedAccounts: () => [], openCache: () => ({}), prune: () => { pruned++; return 3; } });
+  const logged = [];
+  const w = await mc.watch({ log: (m) => logged.push(m) });
+  assert.equal(await w.start(), w);
+  assert.equal(pruned, 1);
+  assert.ok(logged.includes('no accounts to watch'));
+  assert.equal(w.timers.length, 0);
+  w.stop();
+  w.stop();
+});
+
+test('an onBody that never settles is given up after 5 s: the check completes and mail is emitted', async (t) => {
+  const accounts = { work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false }, cache: {} } };
+  const { mc, setInbox } = fakeCore({ state: keptState(), accounts });
+  const bodies = fakeCache(mc);
+  const called = deferred();
+  const logged = [];
+  const w = await mc.watch({ push: false, log: (m) => logged.push(m), onBody: () => { called.resolve(); return new Promise(() => {}); } });
+  const mail = [];
+  w.on('mail', ({ items }) => mail.push(...items.map((i) => i.id)));
+  await w.start();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  setInbox(async () => [{ id: 'work:2', subject: 'stuck', isRead: false }]);
+  const checked = w.check('work');
+  await called.promise;
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.deepEqual(mail, [], 'still waiting just before the bound');
+  t.mock.timers.tick(1);
+  await checked;
+  assert.deepEqual(bodies, ['work:2']);
+  assert.deepEqual(mail, ['work:2']);
+  assert.deepEqual(logged.filter((m) => /onBody took too long/.test(m)), ['[work] onBody took too long for stuck']);
+  w.stop();
+});
+
+test('stop() while a body\'s hook is pending: no further body is stored or told', async () => {
+  const accounts = { work: { provider: 'ews', host: 'https://x', email: 'me@x', calendar: { watch: false }, cache: {} } };
+  const { mc, setInbox } = fakeCore({ state: keptState(), accounts });
+  const bodies = fakeCache(mc);
+  const called = deferred();
+  const release = deferred();
+  const told = [];
+  const w = await mc.watch({ push: false, onBody: (account, m) => { told.push(m.id); called.resolve(); return release.promise; } });
+  await w.start();
+  setInbox(async () => [{ id: 'work:3', subject: 'b', isRead: false }, { id: 'work:2', subject: 'a', isRead: false }]);
+  const checked = w.check('work');
+  await called.promise;
+  w.stop();
+  release.resolve();
+  await checked;
+  assert.deepEqual(bodies, ['work:3']);
+  assert.deepEqual(told, ['work:3']);
+});

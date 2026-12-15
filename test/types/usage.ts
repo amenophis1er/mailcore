@@ -55,7 +55,8 @@ async function main(): Promise<void> {
   const people = mc.people('ann', { limit: 5 });
   const changes = await c.changesIn('inbox', { mark: null });
   const gate = { blocked: () => false, ok: () => {}, failed: (e: Error) => console.error(e.message) };
-  await mc.watch({ authGate: () => gate });
+  const gated = await mc.watch({ authGate: () => gate, onBody: (account, m) => console.log(account, m.authHeaders?.results.length) });
+  gated.on('fresh', ({ account, items }) => console.log(account, items.filter((i) => i.isRead).length));
   await mc.stream('work', { onNewMail: (how) => console.log(how), onDraftsChange: () => {}, authGate: gate });
   console.log(moved.size, them.threads[0]?.to, all.calendars[0]?.writable, counts.size, people[0]?.n, changes?.reset);
   const g: GoogleContactsResult = await mc.google.contacts('g', { lists: ['saved'] });
