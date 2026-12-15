@@ -541,3 +541,48 @@ test('a mailchanged listener that throws costs a log line, not the rest of the c
   assert.deepEqual(logged.filter((m) => /mailchanged listener failed/.test(m)), ['[work] mailchanged listener failed: listener']);
   assert.ok(!logged.some((m) => /cache write failed/.test(m)));
 });
+
+const isPruneTimer = (/** @type {any} */ x) => x._idleTimeout === 6 * 3600e3;
+
+test('a prune that throws at start leaves caching on: the check writes its rows, the prune timer is on', async (t) => {
+  const { mc, mail, held, list, watch } = cachedCore(t, 'ews');
+  let prunes = 0;
+  mc.cache.prune = () => { prunes++; throw new Error('database is locked'); };
+  list([mail(1, 1), mail(2, 2)]);
+  const logged = [];
+  const w = await watch({ push: false, pollSeconds: 3600, log: (m) => logged.push(m) });
+  t.after(() => w.stop());
+  await w.start();
+  assert.equal(prunes, 1);
+  assert.deepEqual(logged.filter((m) => /cache/.test(m)), ['cache not ready at start (tried again at each check): database is locked']);
+  assert.deepEqual(held(), ['work:1', 'work:2'], 'the rows cached all the same');
+  assert.ok(w.timers.some(isPruneTimer), 'the prune timer is on');
+  w.stop();
+});
+
+for (const provider of ['ews', 'imap']) {
+  test(`a cache that never opens: checks succeed, mail is emitted, one log line per failed cache operation: ${provider}`, async (t) => {
+    const { mc, mail, list, watch } = cachedCore(t, provider);
+    let opens = 0;
+    mc.cache.openCache = () => { opens++; throw new Error('database is locked'); };
+    list([mail(1, 1)]);
+    const logged = [];
+    const w = await watch({ push: false, sync: true, pollSeconds: 3600, log: (m) => logged.push(m) });
+    t.after(() => w.stop());
+    const failures = [];
+    const got = [];
+    w.on('failure', (f) => failures.push(f));
+    w.on('mail', ({ items }) => got.push(...items.map((i) => i.id)));
+    await w.start();
+    list([mail(2, 0.5), mail(1, 1)]);
+    await w.check('work');
+    assert.deepEqual(failures, []);
+    assert.deepEqual(got, ['work:2']);
+    // start, then per check the check's write and (IMAP, sync) the pass after it
+    const perCheck = provider === 'imap' ? ['[work] cache write failed: database is locked', '[work] could not bring the cache in step: database is locked'] : ['[work] cache write failed: database is locked'];
+    assert.deepEqual(logged.filter((m) => /cache/.test(m)), ['cache not ready at start (tried again at each check): database is locked', ...perCheck, ...perCheck]);
+    assert.equal(opens, 1 + perCheck.length * 2);
+    assert.ok(w.timers.some(isPruneTimer));
+    w.stop();
+  });
+}

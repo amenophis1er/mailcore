@@ -616,3 +616,25 @@ test('keepConnection: stop() while a text body is fetched: the HTML is not asked
   assert.deepEqual(s.calls.slice(calls), [], 'no further call on the client');
   assert.deepEqual(s.closed, [s.made[0]], 'the kept connection let go');
 });
+
+test('a cache that cannot be opened at start is not turned off: the first check after it writes, the pass runs, the prune timer is on', async (t) => {
+  const s = syncCore(t, 'imap');
+  const { core, inbox } = s;
+  const [a, b] = [inbox.add(), inbox.add()];
+  s.listing = () => [b, a].map(inbox.item);
+  // the cache file is there (made before), but locked a moment at start
+  core.cache.openCache({ create: true });
+  core.cache.closeCache();
+  const real = core.cache.openCache;
+  let opens = 0;
+  core.cache.openCache = (o) => { if (++opens === 1) throw new Error('database is locked'); return real(o); };
+  const w = await s.watch({ push: false, sync: true, pollSeconds: 3600 });
+  t.after(() => w.stop());
+  await w.start();
+  assert.ok(s.logged.some((m) => /cache not ready at start.*database is locked/.test(m)));
+  assert.ok(!s.logged.some((m) => /cache disabled/.test(m)));
+  assert.deepEqual(core.cache.idsOf('work').sort(), [a, b].map((u) => inbox.item(u).id).sort(), 'the first check cached what it listed');
+  assert.ok(s.count('changesIn') > 0, 'the sync pass ran after the check');
+  assert.ok(w.timers.some((/** @type {any} */ x) => x._idleTimeout === 6 * 3600e3), 'the six-hourly prune timer is on');
+  w.stop();
+});

@@ -158,15 +158,16 @@ export class MailWatch extends EventEmitter {
 
     const cached = this.useCache ? core.cache.cachedAccounts() : [];
     if (cached.length) {
+      // A cache that cannot be opened or pruned now (a lock held a moment) is not turned off: each check, sync pass
+      // and prune opens it on demand and so tries again; a failure there costs that one operation.
       try {
         core.cache.openCache({ create: true });
         const removed = core.cache.prune();
         this.log(`cache: ${cached.join(', ')} → ${core.cache.path}${removed ? ` (pruned ${removed} old rows)` : ''}`);
-        this.#every(gen, () => { try { core.cache.prune(); } catch (e) { this.log('cache prune failed: ' + e.message); } }, 6 * 3600e3);
       } catch (e) {
-        this.log('cache disabled: ' + e.message);
-        this.useCache = false;
+        this.log('cache not ready at start (tried again at each check): ' + e.message);
       }
+      this.#every(gen, () => { try { core.cache.prune(); } catch (e) { this.log('cache prune failed: ' + e.message); } }, 6 * 3600e3);
     } else if (this.useCache) {
       // no account is cached any more: what a cache still holds of them goes (a cache there is: none is made)
       try {
@@ -331,9 +332,9 @@ export class MailWatch extends EventEmitter {
       return wholes.get(folder);
     };
     const step = async (client, run) => {
-      if (acct.cache?.enabled === false || core.cache.openCache() === null) return;
       if (Date.now() < pausedUntil) return;
       try {
+        if (acct.cache?.enabled === false || core.cache.openCache() === null) return;
         // a server that keeps no change counter is asked for every flag of the cached span, at the old pace
         const allFlags = Date.now() - allFlagsAt > RECONCILE_MINUTES * 60e3;
         const r = wholes.has('inbox') ? null : await syncFolder(core, client, name, 'inbox', { allFlags, alive });
@@ -522,7 +523,8 @@ export class MailWatch extends EventEmitter {
   async #poll(client, account, gen, { newFrom = null } = {}) {
     const core = this.core;
     const acct = core.accounts[account];
-    const caching = this.useCache && acct?.cache?.enabled !== false && core.cache.openCache() !== null;
+    let caching = false;
+    try { caching = this.useCache && acct?.cache?.enabled !== false && core.cache.openCache() !== null; } catch (e) { this.log(`[${account}] cache write failed: ${e.message}`); }
     // first poll with a cache: backfill a deeper slice of headers
     const backfill = caching && !(this.#state().baselinedAccounts || {})[account];
     const startedAt = Date.now();
