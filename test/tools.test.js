@@ -105,3 +105,72 @@ test('run() returns data; drafts go through the core with prepared bodies', asyn
   const accounts = await by.list_accounts.run(mc, {});
   assert.deepEqual(accounts, [{ name: 'work', provider: 'ews', mail: true, calendar: 'ews', server: 'https://x', email: 'me@x' }]);
 });
+
+// a core whose calendar and send are stubs that record every mutation and send
+const recordingCore = () => {
+  const mc = core();
+  const done = [];
+  mc.calendar.readEvent = async () => ({ isMeeting: true });
+  mc.calendar.createEvent = async () => { done.push('createEvent'); return { id: 'work:E' }; };
+  mc.calendar.updateEvent = async () => { done.push('updateEvent'); return { ok: true }; };
+  mc.calendar.deleteEvent = async () => { done.push('deleteEvent'); return true; };
+  mc.calendar.respondToEvent = async () => { done.push('respondToEvent'); return true; };
+  mc.send = async () => { done.push('send'); return true; };
+  return { mc, done };
+};
+const CALLS = {
+  send_draft: { id: 'work:D' },
+  create_event: { subject: 's', start: '2026-11-02 10:00', attendees: ['a@x'] },
+  update_event: { id: 'work:1', subject: 'x' },
+  delete_event: { id: 'work:1' },
+  respond_to_event: { id: 'work:1', response: 'accept' }
+};
+
+test('allowSend as a function is asked live: off refuses, switched on allows, with no rebuild', async () => {
+  const { mc, done } = recordingCore();
+  let on = false;
+  const by = Object.fromEntries(mailTools({ allowSend: () => on, sendDisabledHint: 'ask the owner' }).map((t) => [t.name, t]));
+  assert.ok(by.send_draft, 'with a function, send_draft is in the set (it refuses while off)');
+  for (const [name, args] of Object.entries(CALLS)) {
+    await assert.rejects(by[name].run(mc, args), new RegExp(`^Error: ${name}.* would send mail to other people — disabled: ask the owner$`), name);
+  }
+  assert.deepEqual(done, []);
+  on = true;
+  for (const [name, args] of Object.entries(CALLS)) await by[name].run(mc, args);
+  assert.deepEqual(done, ['send', 'createEvent', 'updateEvent', 'deleteEvent', 'respondToEvent']);
+  on = false;
+  await assert.rejects(by.send_draft.run(mc, CALLS.send_draft), /would send mail/);
+  assert.equal(done.length, 5);
+});
+
+test('allowSend as a function: switched off while the event is being read, update/delete_event refuse and touch nothing', async () => {
+  for (const name of ['update_event', 'delete_event']) {
+    const { mc, done } = recordingCore();
+    let on = true;
+    let asked = 0;
+    // the read resolves only after sending was switched off meanwhile
+    mc.calendar.readEvent = async () => { await new Promise((r) => setTimeout(r, 5)); on = false; return { isMeeting: true }; };
+    const by = Object.fromEntries(mailTools({ allowSend: () => { asked++; return on; } }).map((t) => [t.name, t]));
+    await assert.rejects(by[name].run(mc, CALLS[name]), /would send mail to other people/, name);
+    assert.deepEqual(done, [], `${name}: no mutation, no send`);
+    assert.ok(asked >= 1, name);
+  }
+});
+
+test('allowSend as a function that throws counts as not allowed', async () => {
+  const { mc, done } = recordingCore();
+  const by = Object.fromEntries(mailTools({ allowSend: () => { throw new Error('config unreadable'); } }).map((t) => [t.name, t]));
+  for (const [name, args] of Object.entries(CALLS)) await assert.rejects(by[name].run(mc, args), /would send mail to other people — disabled/, name);
+  assert.deepEqual(done, []);
+  // and anything but true (a truthy non-boolean, a promise) is not a yes
+  const by2 = Object.fromEntries(mailTools({ allowSend: () => Promise.resolve(true) }).map((t) => [t.name, t]));
+  await assert.rejects(by2.send_draft.run(mc, CALLS.send_draft), /would send mail/);
+  assert.deepEqual(done, []);
+});
+
+test('allowSend true (a boolean) still sends a draft through the core', async () => {
+  const { mc, done } = recordingCore();
+  const by = Object.fromEntries(mailTools({ allowSend: true }).map((t) => [t.name, t]));
+  assert.deepEqual(await by.send_draft.run(mc, CALLS.send_draft), { sent: true });
+  assert.deepEqual(done, ['send']);
+});

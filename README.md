@@ -322,6 +322,13 @@ send_draft, create/update/delete_event, respond_to_event), `own-calendar` (an ap
 and `effectFor(core, args)` gives the effect of one call. Without `allowSend`, send_draft is absent and calendar
 calls that would mail someone throw before doing anything.
 
+`allowSend` is a boolean fixed when the tools are built, or a sync function for a setting that can change while the
+server runs: `mailTools({ allowSend: () => config().allowSend === true })`. The function is asked at each point a
+tool would send or notify, after the tool's last await (update_event and delete_event ask it once the event has been
+read), so switching sending off mid-call still stops it; a throw or anything but `true` counts as off. With a
+function, send_draft is always in the set and refuses while sending is off (a tool list built once stays the same;
+hide it yourself if your server lists tools dynamically).
+
 ## Errors
 
 Errors are plain `Error`s with a `code`:

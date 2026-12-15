@@ -17,8 +17,9 @@
 //   'local'         changes state without mailing anyone (mark read, files written)
 //   'read'          reads only
 //
-// Sending is refused unless allowSend: send_draft is left out, and the calendar
-// tools throw before anything would mail another person.
+// Sending is refused unless allowSend: send_draft is left out (or, when allowSend is a
+// function, kept and refusing), and the calendar tools throw before anything would mail
+// another person. A function is asked at each such point, after the tool's last await.
 
 import path from 'node:path';
 import fs from 'node:fs';
@@ -42,6 +43,9 @@ export const MAIL_INSTRUCTIONS = mailInstructions({ allowSend: false });
 
 /**
  * mailTools({ allowSend, attachmentsDir?, attachmentsLabel?, sendDisabledHint? }) → MailTool[]
+ *   allowSend         boolean, or () => boolean asked live at each point a tool would send or
+ *                     notify (after its last await; throwing or not returning true = not allowed).
+ *                     A boolean false leaves send_draft out; a function keeps it, refusing while off.
  *   attachmentsDir    default target of save_attachments (default <core.dataDir>/attachments)
  *   attachmentsLabel  how the description names it (default: attachmentsDir, or <dataDir>/attachments)
  *   sendDisabledHint  what the refusal tells the user to do to allow sending
@@ -51,8 +55,14 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
   if (attachmentsLabel === undefined) attachmentsLabel = attachmentsDir || '<dataDir>/attachments';
   const accountSchema = z.string().optional().describe('Account name (default: all accounts)');
   const calendarArg = z.string().optional().describe('Own calendar by name or id (default: the default calendar), or a colleague\'s email for their shared calendar');
+  const live = typeof allowSend === 'function';
+  const sendAllowed = () => {
+    if (!live) return !!allowSend;
+    try { return allowSend() === true; } catch { return false; }
+  };
+  // called right before the step that sends or notifies, never across an await
   const needSend = (what) => {
-    if (!allowSend) throw new Error(`${what} would send mail to other people — disabled: ${sendDisabledHint}`);
+    if (!sendAllowed()) throw new Error(`${what} would send mail to other people — disabled: ${sendDisabledHint}`);
   };
 
   // what a handler needs from one core; built per core, once
@@ -313,7 +323,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
     },
     ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
     async ({ id, changeKey }) => json({ ok: await mail.markRead(id, changeKey, true) })),
-  ...(allowSend ? [
+  ...(live || allowSend ? [
     tool('send_draft', 'others',
       {
           description:
@@ -321,7 +331,10 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
           inputSchema: { id: z.string().describe('Draft id'), changeKey: z.string().optional().describe('changeKey returned when the draft was created/updated') }
         },
       ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
-      async ({ id, changeKey }) => json({ sent: await mail.sendItem(id, changeKey || '') }))
+      async ({ id, changeKey }) => {
+      needSend('send_draft'); // with a live allowSend the tool stays listed while sending is off
+      return json({ sent: await mail.sendItem(id, changeKey || '') });
+    })
   ] : []),
   tool('list_accounts', 'read',
     { description: 'List the configured accounts (name, provider, whether it holds mail, which calendar backend: ews | caldav | google | null, server). Message and event ids are prefixed "<account>:".', inputSchema: {} },
@@ -438,6 +451,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
     ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
     async ({ id, start, end, attendees, optionalAttendees, ...rest }) => {
       const cur = await cal.readEvent(id);
+      // asked after the read: sending may have been switched off while it was awaited
       if (cur.isMeeting || (attendees || []).length || (optionalAttendees || []).length) needSend('update_event on a meeting');
       return json(await cal.updateEvent({ id, start: when(start), end: when(end), attendees, optionalAttendees, ...rest, notify: true }));
     },
@@ -450,6 +464,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
     ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
     async ({ id }) => {
       const cur = await cal.readEvent(id);
+      // asked after the read, as in update_event
       if (cur.isMeeting) needSend('delete_event on a meeting');
       return json({ ok: await cal.deleteEvent(id, { notify: true }) });
     },

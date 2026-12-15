@@ -77,7 +77,10 @@ void main;
 import { mailTools, mailInstructions, MAIL_INSTRUCTIONS, type MailTool, type MailToolEffect } from '@amenophis1er/mailcore/tools';
 const manifest: MailTool[] = mailTools({ allowSend: false }); // no core needed
 const text: string = MAIL_INSTRUCTIONS;
-void manifest; void text;
+let sendingOn = false;
+const live: MailTool[] = mailTools({ allowSend: () => sendingOn, sendDisabledHint: 'turn it on' }); // asked at each call
+sendingOn = true;
+void manifest; void text; void live;
 async function tools(core: Mailcore): Promise<void> {
   const list: MailTool[] = mailTools({ allowSend: false });
   for (const t of list) {

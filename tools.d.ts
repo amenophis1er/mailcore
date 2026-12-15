@@ -31,8 +31,14 @@ export interface MailTool<Shape extends z.ZodRawShape = z.ZodRawShape> {
 }
 
 export interface MailToolsOptions {
-  /** Offer send_draft and allow calendar calls that mail other people. Default false. */
-  allowSend?: boolean;
+  /**
+   * Allow send_draft and calendar calls that mail other people. Default false.
+   * A boolean is fixed when the tools are built; false leaves send_draft out of the set.
+   * A function is asked live (sync) at each point a tool would send or notify, after the
+   * tool's last await; anything but `true`, or a throw, counts as not allowed. With a
+   * function send_draft is always in the set and refuses while sending is off.
+   */
+  allowSend?: boolean | (() => boolean);
   /** Default directory of save_attachments; default <core.dataDir>/attachments. */
   attachmentsDir?: string | null;
   /** How save_attachments' description names that directory; default the path. */
