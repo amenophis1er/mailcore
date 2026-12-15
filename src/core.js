@@ -450,7 +450,8 @@ export class Mailcore {
   /**
    * Save attachments of a message to a directory. `only` filters by
    * attachment id or file name. Returns [{ name, path, size, contentType }].
-   * Existing files are never overwritten (a " (2)" suffix is added).
+   * Existing entries are never overwritten nor followed (a " (2)" suffix is added); the
+   * sender's file name is cleaned so the file always lands directly inside `dir`.
    */
   async saveAttachments(id, dir, { only } = {}) {
     const msg = await this.read(id, { bodyType: 'Text' });
@@ -461,8 +462,7 @@ export class Mailcore {
     const saved = [];
     for (const a of list) {
       const file = await this.getAttachment(id, a.id);
-      const target = uniquePath(dir, safeName(file.name || a.name));
-      fs.writeFileSync(target, file.content, { mode: 0o600 });
+      const target = await writeUnique(dir, safeName(file.name || a.name), file.content);
       saved.push({ name: path.basename(target), path: target, size: file.content.length, contentType: file.contentType });
     }
     return saved;
@@ -595,18 +595,67 @@ function splitDomain(creds) {
   return creds;
 }
 
+const GENERIC_NAME = 'attachment';
+const MAX_NAME_BYTES = 200; // under the usual 255-byte limit, with room for a " (n)" suffix
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CHARS = /[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩\/\\:]/g;
+const WINDOWS_CHARS = /[<>"|?*]/g;
+const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
+
+/**
+ * A file name chosen by a mail's sender, made into one plain entry name: no separators, control or
+ * direction characters, no leading dot or dash, not a reserved device name, at most MAX_NAME_BYTES of
+ * UTF-8 (the extension kept). Nothing usable left (empty, only dots or spaces) → GENERIC_NAME.
+ */
 function safeName(name) {
-  const n = String(name || 'attachment').replace(/[\/\\:\0]/g, '_').replace(/^\.+/, '_').slice(0, 200);
-  return n || 'attachment';
+  let n = String(name ?? '').replace(UNSAFE_CHARS, '_');
+  if (process.platform === 'win32') n = n.replace(WINDOWS_CHARS, '_');
+  n = n.trim();
+  if (!/[^.\s_]/.test(n)) return GENERIC_NAME;
+  n = n.replace(/[. ]+$/, '').replace(/^\.+/, '_').replace(/^-+/, '_'); // trailing dots/spaces: Windows drops them
+  if (RESERVED.test(n)) n = '_' + n;
+  return clipName(n) || GENERIC_NAME;
 }
 
-function uniquePath(dir, name) {
-  let target = path.join(dir, name);
-  if (!fs.existsSync(target)) return target;
+/** `name` cut to MAX_NAME_BYTES of UTF-8 on a character boundary, a short extension kept. */
+function clipName(name) {
+  if (Buffer.byteLength(name) <= MAX_NAME_BYTES) return name;
+  let ext = path.extname(name);
+  if (Buffer.byteLength(ext) > 20) ext = '';
+  let base = name.slice(0, name.length - ext.length);
+  const room = MAX_NAME_BYTES - Buffer.byteLength(ext);
+  const chars = [...base];
+  while (Buffer.byteLength(chars.join('')) > room) chars.pop();
+  base = chars.join('');
+  return base ? base + ext : '';
+}
+
+/** `name` when it is one entry directly inside `dir`, else GENERIC_NAME. */
+function containedName(dir, name) {
+  const target = path.join(dir, name);
+  const ok = name !== '.' && name !== '..' && path.basename(name) === name && path.dirname(path.resolve(target)) === path.resolve(dir);
+  return ok ? name : GENERIC_NAME;
+}
+
+/**
+ * Write `content` to a new file in `dir` named `name`, or "name (2).ext", "name (3).ext"… when taken.
+ * Each try creates the file exclusively (O_CREAT|O_EXCL): an existing entry of any kind — a file, a
+ * directory, a symlink, dangling or not — is never followed nor truncated, and two writers never get
+ * the same name. `dir` itself may be a symlink. → the path written.
+ */
+async function writeUnique(dir, name, content) {
+  name = containedName(dir, name);
   const ext = path.extname(name);
   const base = name.slice(0, name.length - ext.length);
-  for (let i = 2; ; i++) {
-    target = path.join(dir, `${base} (${i})${ext}`);
-    if (!fs.existsSync(target)) return target;
+  for (let i = 1; i <= 10000; i++) {
+    const candidate = containedName(dir, i === 1 ? name : `${base} (${i})${ext}`);
+    const target = path.join(dir, candidate);
+    try {
+      await fs.promises.writeFile(target, content, { flag: 'wx', mode: 0o600 });
+      return target;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
   }
+  throw new Error(`no free name for "${name}" in ${dir}`);
 }
