@@ -7,6 +7,10 @@
 // reset (new UIDVALIDITY) never collides with old ids in the seen-set.
 // Drafts are immutable in IMAP: an edit appends a new message and deletes
 // the old one, so updateDraft/addAttachment return the NEW id as changeKey.
+// What acts on a draft (updateDraft, addAttachment, removeAttachment, sendItem,
+// deleteDraft) acts only inside the Drafts folder, by the draft's UID there
+// (#draftRef, #draftThere): an id that names another folder is refused before
+// anything is asked, and the changeKey is never taken as the id.
 
 import { randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
@@ -15,7 +19,7 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import { displayNameOf } from './accounts.js';
-import { idParts } from './client.js';
+import { idParts, notADraft } from './client.js';
 import { AUTH_HEADER_NAMES, authHeadersFrom, authHeadersOfParsed, headerPairs } from './auth-headers.js';
 import { isAutoReply, AUTO_REPLY_HEADERS } from './auto-reply.js';
 
@@ -203,7 +207,7 @@ export class ImapClient {
         return await fn(c, c.mailbox);
       } catch (e) {
         // (a message that is not there: not an attachment of one that is)
-        if (!(kept && !now && /message not found|no longer in that folder/i.test(String(e?.message)))) throw e;
+        if (!(kept && !now && (/message not found|no longer in that folder/i.test(String(e?.message)) || e?.code === 'NOT_A_DRAFT'))) throw e;
         await anew();
         return await fn(c, c.mailbox);
       }
@@ -453,8 +457,7 @@ export class ImapClient {
       const draftId = await this.#appendDraft(mail);
       return { sent: false, draftId, changeKey: draftId };
     }
-    const raw = await compose(mail);
-    const sent = await this.#folder('sent'); // (before anything leaves)
+    const [raw, sent] = await beforeSending(async () => [await compose(mail), await this.#folder('sent')]); // (before anything leaves)
     await this.#smtpSend(raw, { from: this.self, to: [...to, ...cc, ...bcc] });
     // It has left: a copy in Sent that fails is tried again, and never makes this a send that failed (as in sendItem).
     let sentId = null;
@@ -463,11 +466,11 @@ export class ImapClient {
     return { sent: true, draftId: sentId, changeKey: sentId };
   }
 
-  async updateDraft({ id, changeKey, subject, body, bodyType = 'Text', to, cc, bcc }) {
+  async updateDraft({ id, subject, body, bodyType = 'Text', to, cc, bcc }) {
     if (subject === undefined && body === undefined && to === undefined && cc === undefined && bcc === undefined) {
       throw new Error('updateDraft: nothing to change');
     }
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail) => {
+    const draftId = await this.#rewriteDraft(id, (mail) => {
       if (subject !== undefined) mail.subject = subject;
       if (body !== undefined) {
         if (bodyType === 'HTML') { mail.html = body; mail.text = stripHtml(body); }
@@ -480,8 +483,8 @@ export class ImapClient {
     return { draftId, changeKey: draftId };
   }
 
-  async addAttachment(id, changeKey, { name, contentBase64, contentType, inline = false, contentId }) {
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail) => {
+  async addAttachment(id, _changeKey, { name, contentBase64, contentType, inline = false, contentId }) {
+    const draftId = await this.#rewriteDraft(id, (mail) => {
       mail.attachments.push({
         filename: name, content: Buffer.from(contentBase64, 'base64'), contentType: contentType || undefined,
         ...(inline ? { cid: contentId || name, contentDisposition: 'inline' } : {})
@@ -492,22 +495,28 @@ export class ImapClient {
   }
 
   /** Remove one attachment (id from getMessage().attachments, or its file name) from a draft. */
-  async removeAttachment(id, changeKey, attId) {
-    const { path, uid } = parseId(changeKey || id);
-    const { parsed } = await this.#fetchParsed(path, uid);
-    const at = (parsed.attachments || []).findIndex((x, i) => isAttachment(x, i, attId) || x.filename === attId);
-    if (at < 0) throw new Error(`attachment "${attId}" not found on this draft`);
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail) => { mail.attachments.splice(at, 1); });
+  async removeAttachment(id, _changeKey, attId) {
+    const draftId = await this.#rewriteDraft(id, (mail, parsed) => {
+      const at = (parsed.attachments || []).findIndex((x, i) => isAttachment(x, i, attId) || x.filename === attId);
+      if (at < 0) throw new Error(`attachment "${attId}" not found on this draft`);
+      mail.attachments.splice(at, 1);
+    });
     return { draftId, changeKey: draftId };
   }
 
-  async sendItem(id, changeKey) {
-    const { path, uid } = parseId(changeKey || id);
-    const { parsed, source } = await this.#fetchParsed(path, uid, true);
-    const to = [...addrs(parsed.to), ...addrs(parsed.cc), ...addrs(parsed.bcc)].map((a) => a.email).filter(Boolean);
-    if (to.length === 0) throw new Error('sendItem: the draft has no recipients');
-    const from = addrs(parsed.from)[0]?.email || this.self;
-    const sent = await this.#folder('sent'); // (before anything leaves: an account with no Sent folder sends nothing)
+  async sendItem(id) {
+    // (everything before the SMTP submission sent nothing: said so, sentNothing)
+    const { ref, parsed, source, to, from, sent } = await beforeSending(async () => {
+      const ref = await this.#draftRef(id);
+      // (read inside Drafts, by its UID there: what is sent is what was a draft when it was read)
+      const { parsed, source } = await this.#fetchParsed(ref.path, ref.uid, true, (c, mailbox) => this.#draftThere(c, mailbox, ref));
+      const to = [...addrs(parsed.to), ...addrs(parsed.cc), ...addrs(parsed.bcc)].map((a) => a.email).filter(Boolean);
+      if (to.length === 0) throw new Error('sendItem: the draft has no recipients');
+      const from = addrs(parsed.from)[0]?.email || this.self;
+      const sent = await this.#folder('sent'); // (before anything leaves: an account with no Sent folder sends nothing)
+      return { ref, parsed, source, to, from, sent };
+    });
+    const { path, uid } = ref;
     // It leaves under a Message-ID of its own, not its draft's. On Gmail a mail sent from a draft has been found
     // afterwards as one message marked both sent and draft, under another number in Drafts (what removes the draft
     // below then finds nothing): as read here, Gmail takes a mail submitted under the id of a draft it holds for
@@ -525,7 +534,7 @@ export class ImapClient {
         this.#changed();
         kept = true;
       }
-      if (!await this.#delete(path, uid)) throw new Error('the draft was not removed');
+      if (!await this.#delete(path, uid, (c, mailbox) => this.#draftThere(c, mailbox, ref))) throw new Error('the draft was not removed');
     };
     try { await tidy(); } catch { try { await tidy(); } catch {} }
     return true;
@@ -553,6 +562,19 @@ export class ImapClient {
       if (String(mailbox.uidValidity) !== uidValidity) throw new Error(`message not found: ${id}`);
       if (path === trash) await c.messageDelete(uid, { uid: true });
       else await c.messageMove(uid, trash, { uid: true });
+    }, { sure: true });
+    this.#changed();
+    return true;
+  }
+
+  /** Move a draft to the trash: inside Drafts, by its UID there; anything else is NOT_A_DRAFT, nothing moved. */
+  async deleteDraft(id) {
+    const ref = await this.#draftRef(id);
+    const trash = await this.#folder('trash');
+    await this.#inMailbox(ref.path, async (c, mailbox) => {
+      await this.#draftThere(c, mailbox, ref);
+      if (ref.path === trash) await c.messageDelete(ref.uid, { uid: true });
+      else if (!await c.messageMove(ref.uid, trash, { uid: true })) throw new Error('the mail server did not move the draft to the trash');
     }, { sure: true });
     this.#changed();
     return true;
@@ -673,8 +695,10 @@ export class ImapClient {
     });
   }
 
-  async #fetchParsed(path, uid, withSource = false) {
+  /** `guard(c, mailbox)`: asked first, with the folder selected (a draft's: #draftThere). */
+  async #fetchParsed(path, uid, withSource = false, guard = null) {
     return this.#inMailbox(path, async (c, mailbox) => {
+      if (guard) await guard(c, mailbox);
       const meta = await c.fetchOne(uid, { uid: true, envelope: true, flags: true, bodyStructure: true, internalDate: true, threadId: true }, { uid: true });
       if (!meta) throw new Error('message not found (it may have been moved or deleted)');
       // whole, in one FETCH: download() asks for it 64 KB a command (a mail with an 8 MB attachment was some 170
@@ -774,37 +798,104 @@ export class ImapClient {
     return name ? { name, address: this.self } : this.self;
   }
 
+  /**
+   * A draft into Drafts (it remembers its Bcc), flagged \\Draft and \\Seen: its new id. What was appended must pass the
+   * draft guard (#draftThere: there, in Drafts, with \\Draft): a server whose Drafts keeps no \\Draft (PERMANENTFLAGS
+   * without it, nor \\*: the flag is left out of the APPEND) would hold a draft no draft-only call takes. Then the
+   * copy is removed and DRAFT_FLAG_NOT_KEPT thrown (a rewrite has not removed its original yet).
+   */
   async #appendDraft(mail) {
-    return this.#append(await this.#folder('drafts'), await compose(mail, { keepBcc: true }), ['\\Draft', '\\Seen']); // a draft remembers its Bcc
+    const drafts = await this.#folder('drafts');
+    const id = await this.#append(drafts, await compose(mail, { keepBcc: true }), ['\\Draft', '\\Seen']);
+    const ref = { id, ...parseId(id) };
+    try {
+      await this.#inMailbox(drafts, (c, mailbox) => this.#draftThere(c, mailbox, ref), { sure: true });
+    } catch (e) {
+      if (e?.code !== 'NOT_A_DRAFT') throw e;
+      try { await this.#delete(ref.path, ref.uid); } catch { /* left there */ }
+      throw Object.assign(new Error(`the mail server does not keep the draft flag (\\Draft) in its Drafts folder (${drafts}): no draft was saved, and an existing one is left as it was`), { code: 'DRAFT_FLAG_NOT_KEPT' });
+    }
+    return id;
   }
 
+  /**
+   * A draft written again: read inside Drafts, changed by `mutate(mail, parsed)`, appended as a new draft; the old
+   * one is then removed, by its UID inside Drafts. One that left Drafts meanwhile is never touched there (its UID is
+   * not Drafts'): the new draft is taken back, and the call refused (NOT_A_DRAFT). Its new id.
+   */
   async #rewriteDraft(id, mutate) {
-    const { path, uid } = parseId(id);
-    const { parsed } = await this.#fetchParsed(path, uid);
+    const ref = await this.#draftRef(id);
+    const { path, uid } = ref;
+    const there = (c, mailbox) => this.#draftThere(c, mailbox, ref);
+    const { parsed } = await this.#fetchParsed(path, uid, false, there);
     const mail = draftMail(parsed, { self: this.self, from: this.#from });
-    mutate(mail);
+    mutate(mail, parsed);
     const newId = await this.#appendDraft(mail);
-    await this.#delete(path, uid);
+    try {
+      await this.#delete(path, uid, there);
+    } catch (e) {
+      if (e?.code !== 'NOT_A_DRAFT') throw e;
+      const made = parseId(newId);
+      try { await this.#delete(made.path, made.uid, (c, mailbox) => this.#draftThere(c, mailbox, { ...made, id: newId })); } catch { /* left as a draft */ }
+      throw e;
+    }
     return newId;
   }
 
-  async #delete(path, uid) {
-    const out = await this.#inMailbox(path, (c) => c.messageDelete(uid, { uid: true }), { sure: true });
+  /** `guard(c, mailbox)`: asked first, with the folder selected; what it throws stops the delete. */
+  async #delete(path, uid, guard = null) {
+    const out = await this.#inMailbox(path, async (c, mailbox) => {
+      if (guard) await guard(c, mailbox);
+      return c.messageDelete(uid, { uid: true });
+    }, { sure: true });
     this.#changed();
     return out;
   }
 
+  /**
+   * The draft an id names: { id, path, uidValidity, uid }, its path being the Drafts folder's. Anything else (an id
+   * of another folder, or no IMAP id) is NOT_A_DRAFT, before anything is asked of the folder.
+   */
+  async #draftRef(id) {
+    let ref;
+    try { ref = { id, ...parseId(id) }; } catch { throw notADraft(id); }
+    if (ref.path !== await this.#folder('drafts')) throw notADraft(id);
+    return ref;
+  }
+
+  /**
+   * With Drafts selected: the draft `ref` names is there (the same generation of the folder, its UID in it) and is
+   * a draft (\\Draft, read in the same FETCH: a received mail filed in Drafts is not one), else NOT_A_DRAFT. Every
+   * draft written here carries \\Draft (#appendDraft).
+   */
+  async #draftThere(c, mailbox, ref) {
+    if (mailbox?.path !== undefined && mailbox.path !== ref.path) throw notADraft(ref.id);
+    if (String(mailbox?.uidValidity) !== ref.uidValidity) throw notADraft(ref.id);
+    const m = await c.fetchOne(ref.uid, { uid: true, flags: true }, { uid: true });
+    if (!m || !(m.flags instanceof Set ? m.flags : new Set(m.flags || [])).has('\\Draft')) throw notADraft(ref.id);
+  }
+
+  /**
+   * Hand a mail to the SMTP server. How a failure is marked: sentNothing when the whole message had not been written
+   * after DATA was accepted (no server takes a message without its end); SEND_UNKNOWN (its own code kept as
+   * priorCode) when it had been and no answer came (a timeout, the line cut): it may have gone. A server that
+   * answered the message with a refusal (4xx/5xx after DATA) is left as it is: not sent, and said so by the server.
+   */
   async #smtpSend(raw, envelope) {
     const s = this.acct.smtp || {};
-    if (!s.host) throw new Error(`account "${this.acct.name}": smtp.host is not set — sending needs SMTP`);
+    if (!s.host) throw Object.assign(new Error(`account "${this.acct.name}": smtp.host is not set — sending needs SMTP`), { sentNothing: true });
+    let written = false; // the whole message written to the server after its DATA was accepted (nodemailer says so as the stream ends)
+    const logger = { info: (meta) => { if (meta?.tnx === 'message' && meta.inByteCount !== undefined) written = true; }, trace() {}, debug() {}, warn() {}, error() {}, fatal() {} };
+    const accessToken = typeof this.creds.oauth === 'function' ? await beforeSending(() => this.creds.oauth()) : null;
     const transport = nodemailer.createTransport({
+      logger,
       host: s.host,
       port: Number(s.port || 587),
       secure: !!s.secure,
       // not encrypted from the start: encrypted by STARTTLS, or nothing is sent (set for accounts added from the panel)
       requireTLS: !s.secure && !!s.requireTLS,
       auth: typeof this.creds.oauth === 'function'
-        ? { type: 'OAuth2', user: this.creds.username || this.acct.email, accessToken: await this.creds.oauth() }
+        ? { type: 'OAuth2', user: this.creds.username || this.acct.email, accessToken }
         : { user: this.creds.username || this.acct.email, pass: this.creds.password },
       tls: s.rejectUnauthorized === false ? { rejectUnauthorized: false } : undefined
     });
@@ -812,12 +903,44 @@ export class ImapClient {
       await transport.sendMail({ raw, envelope });
     } catch (e) {
       // Microsoft 365 with SMTP sign-in turned off for the mailbox (its organisation's default): not a wrong sign-in
-      if (/5\.7\.139|SmtpClientAuthentication/i.test(String(e?.response || e?.message || ''))) throw new Error('sending is turned off for this mailbox by its organisation (SMTP AUTH): its administrator can turn it on; the draft is kept');
-      throw tagAuth(e);
+      if (/5\.7\.139|SmtpClientAuthentication/i.test(String(e?.response || e?.message || ''))) throw Object.assign(new Error('sending is turned off for this mailbox by its organisation (SMTP AUTH): its administrator can turn it on; the draft is kept'), { sentNothing: true });
+      throw smtpOutcome(e, written);
     } finally {
       transport.close();
     }
   }
+}
+
+/** fn(), whose failure sent nothing (it comes before anything is handed to the server): marked sentNothing. */
+async function beforeSending(fn) {
+  try { return await fn(); } catch (e) { throw (e && typeof e === 'object' ? Object.assign(e, { sentNothing: true }) : e); }
+}
+
+/**
+ * An SMTP failure (nodemailer's: its code, command, responseCode, originalCode, timeoutType) marked by how far the
+ * mail went. sentNothing only where it is known that nothing was handed over: no connection made (refused, no such
+ * host, a connect or greeting timeout), the session refused at its start (greeting, EHLO/HELO, STARTTLS, TLS), the
+ * sign-in refused, MAIL FROM, RCPT TO or DATA refused before the body, or nodemailer's own checks. The server
+ * answering the message itself with a refusal (4xx/5xx after DATA) stays a plain refusal. Anything else (the line
+ * cut or a timeout at a step nodemailer does not name, an error of no known kind) is SEND_UNKNOWN, its own code
+ * kept as priorCode. `written`: nodemailer logged the whole message as written; it only ever moves a case towards
+ * SEND_UNKNOWN, never towards "not sent".
+ */
+export function smtpOutcome(e, written) {
+  if (!e || typeof e !== 'object') return e;
+  const code = String(e.code || '');
+  const command = String(e.command || '');
+  const refusedMessage = code === 'EMESSAGE' && command === 'DATA' && !!e.responseCode;
+  const before = !refusedMessage && (
+    /^(EDNS|ETLS|EAUTH|EENVELOPE|EREQUIRETLS)$/.test(code)
+    || (code === 'EMESSAGE' && /^(API|MAIL FROM)$/.test(command))
+    || (/^(ESOCKET|ECONNECTION)$/.test(code) && /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN)$/.test(String(e.originalCode || '')))
+    || (code === 'ETIMEDOUT' && /^(CONNECT_TIMEOUT|GREETING_TIMEOUT|UPGRADE_TIMEOUT)$/.test(String(e.timeoutType || '')))
+    || (/^(ECONNECTION|EPROTOCOL)$/.test(code) && /^(EHLO|HELO|LHLO|STARTTLS)$/.test(command))
+    || (code === 'EPROTOCOL' && command === 'CONN' && /^Invalid greeting/.test(String(e.message))));
+  if (refusedMessage) return e;
+  if (before && !written) return Object.assign(tagAuth(e), { sentNothing: true });
+  return Object.assign(e, { priorCode: e.code, code: 'SEND_UNKNOWN' });
 }
 
 // --- drafts: what a reply, a forward or a draft written again is made of (shared with jmap.js) -------------

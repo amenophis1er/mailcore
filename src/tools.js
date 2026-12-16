@@ -13,7 +13,9 @@
 //                   responses). For create/update/delete_event `effect` is the
 //                   worst case and effectFor(args) the effect of one call.
 //   'own-calendar'  an appointment on my own calendar, nobody else involved
-//   'draft'         creates, edits or deletes a draft; nothing is sent
+//   'draft'         creates, edits or deletes a draft; nothing is sent. update_draft, add_attachment,
+//                   delete_draft (and send_draft) act only on an item that IS a draft: any other id (an
+//                   inbox message's) is refused by the core (NOT_A_DRAFT), nothing changed, deleted or sent
 //   'local'         changes state without mailing anyone (mark read, files written)
 //   'read'          reads only
 //
@@ -102,7 +104,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
         createMessage: (o, account) => core.withClient(account, (c) => c.createMessage(o)),
         addAttachment: (id, ck, a) => core.addAttachment(id, ck, a),
         updateDraft: (o) => core.updateDraft(o),
-        deleteItem: (id, ck) => core.deleteItem(id, ck),
+        deleteDraft: (id, ck) => core.deleteDraft(id, ck),
         markRead: (id, ck) => core.markRead(id, true, ck),
         sendItem: (id, ck) => core.send(id, ck)
       },
@@ -332,7 +334,7 @@ export function mailTools({ allowSend = false, attachmentsDir, attachmentsLabel,
       }
     },
     ({ core, mail, cal, json, when, needSend, getThread, awaitingReply, saveAttachments, attachmentsDir }) =>
-    async ({ id, changeKey }) => json({ ok: await mail.deleteItem(id, changeKey) })),
+    async ({ id, changeKey }) => json({ ok: await mail.deleteDraft(id, changeKey) })),
   tool('mark_read', 'local',
     {
       description: 'Mark a message as read.',

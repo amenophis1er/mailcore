@@ -393,3 +393,21 @@ test('save_attachments: through a symlinked parent, the saved paths start with a
     assert.ok(fs.existsSync(path.join(tmp, 'real-parent', 'attachments', 'sub', 'f.txt')));
   });
 });
+
+test('the draft tools go through the core\'s draft-only methods: delete_draft is deleteDraft, never the generic deleteItem; a refusal is the tool\'s error', async () => {
+  const mc = core();
+  const asked = [];
+  const refuse = (what) => async (...a) => { asked.push([what, ...a]); throw Object.assign(new Error(`not a draft: ${a[0]?.id ?? a[0]}`), { code: 'NOT_A_DRAFT' }); };
+  mc.deleteItem = async () => { throw new Error('the generic delete must not be reached'); };
+  mc.deleteDraft = refuse('deleteDraft');
+  mc.updateDraft = refuse('updateDraft');
+  mc.addAttachment = refuse('addAttachment');
+  mc.send = refuse('send');
+  const by = Object.fromEntries(mailTools({ allowSend: true, readAttachment: async () => Buffer.from('x') }).map((t) => [t.name, t]));
+  const id = 'work:INBOX-MESSAGE';
+  await assert.rejects(by.delete_draft.run(mc, { id }), { code: 'NOT_A_DRAFT', message: `not a draft: ${id}` });
+  await assert.rejects(by.update_draft.run(mc, { id, changeKey: 'k', subject: 's' }), { code: 'NOT_A_DRAFT' });
+  await assert.rejects(by.add_attachment.run(mc, { id, path: '/x/a.txt' }), { code: 'NOT_A_DRAFT' });
+  await assert.rejects(by.send_draft.run(mc, { id }), { code: 'NOT_A_DRAFT' });
+  assert.deepEqual(asked.map((a) => a[0]), ['deleteDraft', 'updateDraft', 'addAttachment', 'send']);
+});

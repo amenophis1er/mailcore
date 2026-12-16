@@ -15,7 +15,14 @@
 //   addAttachment(id, changeKey, { name, contentBase64, contentType, inline, contentId }) → { attachmentId, changeKey, draftId? (IMAP: the draft's new id) }
 //   bodyType is 'Text' (default) or 'HTML' — see body.js (prepareBody) for Markdown.
 //   sendItem(id, changeKey)             → true
-//   deleteItem(id, changeKey)           → true   (move to trash)
+//   deleteItem(id, changeKey)           → true   (move to trash; any message)
+//   deleteDraft(id, changeKey)          → true   (move to trash; a draft only)
+//
+// Drafts only: updateDraft, addAttachment, removeAttachment, sendItem and deleteDraft act on an item that IS a
+// draft (in the Drafts folder; on EWS also IsDraft, on JMAP also $draft), and refuse anything else with
+// NOT_A_DRAFT (see notADraft) before anything is changed or sent. Each backend checks it in one place, as part
+// of the change where its protocol allows (IMAP: by UID inside Drafts; JMAP: a change guarded by ifInState;
+// EWS: the change key read with the check). On IMAP and JMAP the changeKey is never taken as the id there.
 //   moveItems(ids, folder)              → Map old id → new id
 //   markRead(id, changeKey, isRead)     → true
 //   setFlag(id, changeKey, flagged)     → true
@@ -42,6 +49,11 @@
 
 import { calendarProvider, hasMail } from './accounts.js';
 import { replaceAboveQuote } from './body.js';
+
+/** The refusal of a draft-only operation on an item that is not a draft (or is no longer one): nothing was done. */
+export function notADraft(id) {
+  return Object.assign(new Error(`not a draft: ${id}`), { code: 'NOT_A_DRAFT', sentNothing: true });
+}
 
 export function isAuthError(e) {
   return !!e && (e.code === 'EWS_AUTH' || e.code === 'MAIL_AUTH');
@@ -224,6 +236,8 @@ export class AccountClient {
   async addAttachment(id, ck, a) { return this.#result(await this.backend.addAttachment(this.#in(id), this.#ck(ck), a)); }
   sendItem(id, ck) { return this.backend.sendItem(this.#in(id), this.#ck(ck)); }
   deleteItem(id, ck) { return this.backend.deleteItem(this.#in(id), this.#ck(ck)); }
+  /** Move a draft to the trash: refused (NOT_A_DRAFT) for anything that is not a draft. */
+  deleteDraft(id, ck) { return this.backend.deleteDraft(this.#in(id), this.#ck(ck)); }
   /** Move messages to a folder: Map old id → new id (the moved message's), or → null for one that is no longer there. */
   async moveItems(ids, folder) {
     const m = await this.backend.moveItems(ids.map((id) => this.#in(id)), folder);

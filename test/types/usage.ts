@@ -93,3 +93,14 @@ async function tools(core: Mailcore): Promise<void> {
   console.log(mailInstructions({ allowSend: false, name: 'an-app' }));
 }
 void tools;
+
+// a draft-changing call may hand back a new id (IMAP and JMAP write the draft again): the next call uses it
+async function removeThenSend(core: Mailcore, id: string, ck: string | null): Promise<boolean> {
+  const added = await core.addAttachment(id, ck, { name: 'a.txt', contentBase64: 'eA==' });
+  const afterAdd: string = added.draftId ?? id;
+  const removed = await core.removeAttachment(afterAdd, added.changeKey, 'a.txt');
+  const next: string = removed.draftId ?? afterAdd;
+  const edited = await core.updateDraft({ id: next, changeKey: removed.changeKey ?? '', subject: 's' });
+  return core.send(edited.draftId ?? next, edited.changeKey);
+}
+void removeThenSend;

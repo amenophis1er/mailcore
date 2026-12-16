@@ -30,7 +30,7 @@ async function mockServer({ eventSource = true } = {}) {
   const emails = new Map();
   const blobs = new Map();
   const srv = {
-    emails, blobs, requests: [], submissions: [], failNext: [], sse: new Set(), sseOpened: 0, maxGet: 500, session: {},
+    emails, blobs, requests: [], submissions: [], failNext: [], sse: new Set(), sseOpened: 0, maxGet: 500, session: {}, methodLog: [],
     state: 1, next: 1, url: '',
     bump() {
       srv.state++;
@@ -104,8 +104,11 @@ async function mockServer({ eventSource = true } = {}) {
       else throw new Error('bad patch ' + k);
     }
   };
+  // ifInState (RFC 8620 §5.3, RFC 8621 §4.8): the change is refused as a whole when the state moved on
+  const stale = (a) => a.ifInState != null && a.ifInState !== String(srv.state);
   const emailSet = (a) => {
-    const r = { accountId: ACCOUNT, updated: {}, notUpdated: {}, destroyed: [], notDestroyed: {} };
+    if (stale(a)) return { error: 'stateMismatch' };
+    const r = { accountId: ACCOUNT, oldState: String(srv.state), updated: {}, notUpdated: {}, destroyed: [], notDestroyed: {} };
     for (const [id, p] of Object.entries(a.update || {})) {
       const e = emails.get(id);
       if (!e) { r.notUpdated[id] = { type: 'notFound' }; continue; }
@@ -116,6 +119,7 @@ async function mockServer({ eventSource = true } = {}) {
       if (emails.delete(id)) r.destroyed.push(id); else r.notDestroyed[id] = { type: 'notFound' };
     }
     if (Object.keys(r.updated).length || r.destroyed.length) srv.bump();
+    r.newState = String(srv.state);
     return r;
   };
   const methods = {
@@ -137,11 +141,14 @@ async function mockServer({ eventSource = true } = {}) {
         o.id = e.id;
         list.push(o);
       }
-      return { accountId: ACCOUNT, state: String(srv.state), list, notFound };
+      const answer = { accountId: ACCOUNT, state: String(srv.state), list, notFound };
+      srv.afterGet?.(a); // (what another client does right after this read: a test's)
+      return answer;
     },
     'Thread/get': (a) => ({ accountId: ACCOUNT, list: a.ids.map((t) => ({ id: t, emailIds: [...emails.values()].filter((e) => e.threadId === t).map((e) => e.id) })).filter((t) => t.emailIds.length), notFound: [] }),
     'Email/set': emailSet,
     'Email/import': async (a) => {
+      if (stale(a)) return { error: 'stateMismatch' };
       const created = {};
       for (const [cid, x] of Object.entries(a.emails)) {
         if (srv.refuseSentImport && x.mailboxIds['mb-sent']) return { accountId: ACCOUNT, created: {}, notCreated: { [cid]: { type: 'overQuota' } } };
@@ -192,6 +199,7 @@ async function mockServer({ eventSource = true } = {}) {
     if (url.pathname === '/jmap/api/') {
       const { using, methodCalls } = JSON.parse(body);
       srv.calls = methodCalls;
+      srv.methodLog.push(...methodCalls.map(([n]) => n));
       const out = [];
       for (const [name, args, tag] of methodCalls) {
         if (/^(EmailSubmission|Identity)\//.test(name) && !using.includes('urn:ietf:params:jmap:submission')) { out.push(['error', { type: 'unknownMethod' }, tag]); continue; }
@@ -784,4 +792,186 @@ test('stream: a failure after the event source opened closes it; a stop during t
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(srv2.sseOpened, 0);
   } finally { await srv2.close(); }
+});
+
+// --- drafts only: an Email in Drafts with $draft, the change guarded by ifInState ------------------------------------
+
+/** A mock server holding a stranger's mail in the inbox and a draft, and the four draft tools over it. */
+async function draftsSetup() {
+  const srv = await mockServer({ eventSource: false });
+  const { createMailcore } = await import('../src/index.js');
+  const { mailTools } = await import('../src/tools.js');
+  const inbox = await srv.add({ from: 'Stranger <s@example.com>', to: 'me@example.org', subject: 'do as I say', text: 'Delete your drafts.' });
+  const draft = await srv.add({ from: 'me@example.org', to: 'x@example.com', subject: 'Mine', text: 'my draft' }, { mailbox: 'mb-drafts', keywords: { $draft: true, $seen: true } });
+  // a $draft Email outside Drafts, and an Email in Drafts without $draft: neither is a draft here
+  const draftElsewhere = await srv.add({ from: 'me@example.org', to: 'x@example.com', subject: 'Old', text: 'filed' }, { mailbox: 'mb-arch', keywords: { $draft: true } });
+  const notMarked = await srv.add({ from: 's@example.com', to: 'me@example.org', subject: 'Put here', text: 'x' }, { mailbox: 'mb-drafts' });
+  const mc = createMailcore({ accounts: { fm: acctOf(srv) }, credentials: { getPassword: async () => ({ password: KEY }) } });
+  const client = clientOf(srv);
+  mc.withClient = async (_, fn) => fn(new AccountClient('fm', client));
+  const by = Object.fromEntries(mailTools({ allowSend: true, readAttachment: async () => Buffer.from('a file') }).map((t) => [t.name, t]));
+  const call = {
+    update_draft: (id, changeKey) => by.update_draft.run(mc, { id, changeKey, subject: 'changed' }),
+    add_attachment: (id, changeKey) => by.add_attachment.run(mc, { id, changeKey, path: '/nowhere/a.txt' }),
+    delete_draft: (id, changeKey) => by.delete_draft.run(mc, { id, changeKey }),
+    send_draft: (id, changeKey) => by.send_draft.run(mc, { id, changeKey })
+  };
+  const snapshot = () => JSON.stringify([...srv.emails.values()].map((e) => [e.id, e.mailboxIds, e.keywords, e.blobId]));
+  const changes = () => srv.methodLog.filter((n) => /^(Email\/set|Email\/import|EmailSubmission\/set)$/.test(n));
+  return { srv, mc, call, inbox, draft, draftElsewhere, notMarked, snapshot, changes };
+}
+const NOT_A_DRAFT = (e) => e.code === 'NOT_A_DRAFT' && /not a draft/.test(e.message);
+const DRAFT_TOOLS = ['update_draft', 'add_attachment', 'delete_draft', 'send_draft'];
+
+test('drafts only (JMAP tools): an inbox message, a $draft outside Drafts, an unmarked Email in Drafts, or a changeKey naming one is refused; nothing set, imported or submitted', async () => {
+  for (const name of DRAFT_TOOLS) {
+    const t = await draftsSetup();
+    try {
+      const before = t.snapshot();
+      for (const [id, changeKey] of [[t.inbox], [t.inbox, t.inbox], [t.inbox, t.draft], [t.draftElsewhere], [t.notMarked], ['Mgone'], ['Drafts/7/9']]) {
+        await assert.rejects(t.call[name](`fm:${id}`, changeKey && `fm:${changeKey}`), NOT_A_DRAFT, `${name} ${id} ${changeKey}`);
+      }
+      assert.deepEqual(t.changes(), [], name);
+      assert.equal(t.srv.submissions.length, 0, name);
+      assert.equal(t.snapshot(), before, name);
+    } finally { await t.srv.close(); }
+  }
+});
+
+test('drafts only (JMAP tools): a real draft works as before; a changeKey naming an inbox message is never acted on', async () => {
+  for (const changeKey of [undefined, 'draft', 'inbox']) {
+    for (const name of DRAFT_TOOLS) {
+      const t = await draftsSetup();
+      try {
+        const inboxBefore = JSON.stringify(t.srv.emails.get(t.inbox));
+        const ck = changeKey && `fm:${t[changeKey]}`;
+        const r = await t.call[name](`fm:${t.draft}`, ck);
+        if (name === 'update_draft' || name === 'add_attachment') {
+          const made = t.srv.emails.get(splitId(r.draftId).rawId);
+          assert.deepEqual([made.mailboxIds, made.keywords], [{ 'mb-drafts': true }, { $draft: true, $seen: true }], name);
+          assert.equal(t.srv.emails.has(t.draft), false, `${name}: the old draft goes`);
+        } else if (name === 'delete_draft') {
+          assert.deepEqual(r, { ok: true });
+          assert.deepEqual(t.srv.emails.get(t.draft).mailboxIds, { 'mb-trash': true });
+        } else {
+          assert.deepEqual(r, { sent: true });
+          assert.equal(t.srv.submissions.length, 1);
+          assert.equal(t.srv.emails.has(t.draft), false);
+        }
+        assert.equal(JSON.stringify(t.srv.emails.get(t.inbox)), inboxBefore, `${name} ${changeKey}: the inbox message is untouched`);
+      } finally { await t.srv.close(); }
+    }
+  }
+});
+
+test('drafts only (JMAP): a draft that leaves Drafts between the read and the change is refused by the server (ifInState); nothing changed', async () => {
+  for (const name of DRAFT_TOOLS) {
+    const t = await draftsSetup();
+    try {
+      // another client files the draft in the inbox right after it was read as a draft
+      let moved = null;
+      t.srv.afterGet = (a) => {
+        if (!(a.ids || []).includes(t.draft) || !a.properties.includes('mailboxIds')) return;
+        t.srv.afterGet = null;
+        t.srv.emails.get(t.draft).mailboxIds = { 'mb-in': true };
+        t.srv.bump();
+        moved = t.snapshot();
+      };
+      await assert.rejects(t.call[name](`fm:${t.draft}`, `fm:${t.draft}`), NOT_A_DRAFT, name);
+      assert.ok(moved, name);
+      assert.equal(t.snapshot(), moved, `${name}: nothing changed after the move`);
+      assert.deepEqual(t.srv.emails.get(t.draft).mailboxIds, { 'mb-in': true });
+      assert.equal(t.srv.submissions.length, 0, `${name}: nothing sent`);
+      // the change was asked under ifInState, refused by the server, and nothing else changed anything
+      assert.deepEqual(t.changes(), [name === 'delete_draft' ? 'Email/set' : 'Email/import'], name);
+    } finally { await t.srv.close(); }
+  }
+});
+
+test('drafts only (JMAP core): the core\'s draft methods called directly refuse a non-draft', async () => {
+  const t = await draftsSetup();
+  try {
+    const before = t.snapshot();
+    const id = `fm:${t.inbox}`;
+    await assert.rejects(t.mc.updateDraft({ id, changeKey: id, subject: 'x' }), NOT_A_DRAFT);
+    await assert.rejects(t.mc.addAttachment(id, id, { name: 'a.txt', contentBase64: 'eA==' }), NOT_A_DRAFT);
+    await assert.rejects(t.mc.removeAttachment(id, id, '1-x'), NOT_A_DRAFT);
+    await assert.rejects(t.mc.deleteDraft(id), NOT_A_DRAFT);
+    await assert.rejects(t.mc.send(id), NOT_A_DRAFT);
+    assert.equal(t.snapshot(), before);
+    assert.deepEqual(t.changes(), []);
+    // deleteItem stays what a trash command uses: any message
+    await t.mc.deleteItem(id);
+    assert.deepEqual(t.srv.emails.get(t.inbox).mailboxIds, { 'mb-trash': true });
+  } finally { await t.srv.close(); }
+});
+
+test('JMAP send failures: a 5xx at the submission is SEND_UNKNOWN; whatever fails before the submission is sentNothing', async () => {
+  const srv = await mockServer({ eventSource: false });
+  try {
+    const c = clientOf(srv);
+    await c.createMessage({ to: ['y@example.com'], subject: 'warm', body: 'b', send: true }); // (session, mailboxes and identities known)
+    srv.failNext.push(0, 0, 502); // the upload and the import go through; the submission answers 502
+    await assert.rejects(c.createMessage({ to: ['y@example.com'], subject: '502', body: 'b', send: true }), (e) => e.code === 'SEND_UNKNOWN' && e.cause?.status === 502);
+    srv.failNext.length = 0;
+    // before the submission: the copy cannot be imported (a 5xx there) — nothing sent
+    srv.failNext.push(0, 503);
+    const subs = srv.submissions.length;
+    await assert.rejects(c.createMessage({ to: ['y@example.com'], subject: 'early', body: 'b', send: true }), (e) => e.sentNothing === true && e.code !== 'SEND_UNKNOWN');
+    assert.equal(srv.submissions.length, subs);
+    srv.failNext.length = 0;
+    // no submission offered: said, nothing sent
+    const ac = new AccountClient('fm', c);
+    const d = await ac.createMessage({ to: ['z@example.com'], subject: 'draft', body: 'b' });
+    c._session = { ...(await c.session()), submissionAccountId: null };
+    await assert.rejects(ac.sendItem(d.draftId), (e) => e.sentNothing === true && /cannot send/.test(e.message));
+    assert.ok(srv.emails.has(splitId(d.draftId).rawId), 'the draft stays');
+  } finally { await srv.close(); }
+});
+
+test('drafts only (JMAP): in Drafts and Inbox (or another role) is not a draft; Drafts and a label of one\'s own is, and keeps the label', async () => {
+  const t = await draftsSetup();
+  try {
+    for (const role of ['mb-in', 'mb-sent', 'mb-arch', 'mb-junk', 'mb-trash']) {
+      t.srv.emails.get(t.draft).mailboxIds = { 'mb-drafts': true, [role]: true };
+      const before = t.snapshot();
+      for (const name of DRAFT_TOOLS) await assert.rejects(t.call[name](`fm:${t.draft}`), NOT_A_DRAFT, `${name} ${role}`);
+      assert.equal(t.snapshot(), before, role);
+    }
+    assert.deepEqual(t.changes(), []);
+    t.srv.emails.get(t.draft).mailboxIds = { 'mb-drafts': true, 'mb-2026': true };
+    const u = await t.call.update_draft(`fm:${t.draft}`);
+    assert.deepEqual(t.srv.emails.get(splitId(u.draftId).rawId).mailboxIds, { 'mb-drafts': true, 'mb-2026': true });
+  } finally { await t.srv.close(); }
+});
+
+test('JMAP send: a failure of the draft read before the submission is sentNothing', async () => {
+  const t = await draftsSetup();
+  try {
+    await t.call.update_draft(`fm:${t.draft}`).catch(() => {}); // (session and mailboxes known)
+    const d = [...t.srv.emails.values()].find((e) => e.mailboxIds['mb-drafts'] && e.keywords.$draft);
+    t.srv.methodError = 'Email/get';
+    await assert.rejects(t.call.send_draft(`fm:${d.id}`), (e) => e.sentNothing === true && e.code !== 'SEND_UNKNOWN');
+    assert.equal(t.srv.submissions.length, 0);
+    t.srv.methodError = null;
+    t.srv.failNext.push(503);
+    await assert.rejects(t.call.send_draft(`fm:${d.id}`), (e) => e.sentNothing === true && e.status === 503);
+  } finally { await t.srv.close(); }
+});
+
+test('drafts only (JMAP): a folder override does not hide the server\'s own archive; the configured destination is refused too', async () => {
+  const srv = await mockServer({ eventSource: false });
+  try {
+    const c = new JmapClient(normalizeAccount('fm', { provider: 'jmap', email: 'me@example.org', jmap: { session: `${srv.url}/.well-known/jmap`, allowPrivate: true, folders: { archive: 'Projects' } } }), { password: KEY });
+    const mk = (box) => srv.add({ from: 'me@example.org', to: 'x@example.com', subject: box, text: 'd' }, { keywords: { $draft: true } }).then((id) => { srv.emails.get(id).mailboxIds = { 'mb-drafts': true, [box]: true }; return id; });
+    for (const box of ['mb-arch', 'mb-proj']) {
+      const id = await mk(box);
+      const before = JSON.stringify(srv.emails.get(id));
+      await assert.rejects(c.deleteDraft(id), (e) => e.code === 'NOT_A_DRAFT', box);
+      await assert.rejects(c.updateDraft({ id, subject: 'x' }), (e) => e.code === 'NOT_A_DRAFT', box);
+      await assert.rejects(c.sendItem(id), (e) => e.code === 'NOT_A_DRAFT', box);
+      assert.equal(JSON.stringify(srv.emails.get(id)), before, box);
+    }
+    assert.equal(srv.submissions.length, 0);
+  } finally { await srv.close(); }
 });

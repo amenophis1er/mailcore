@@ -8,7 +8,9 @@ import type { Mailcore } from './index.js';
  * What a call can do, strictest first:
  * - 'others': sends mail to someone, or changes a meeting that has other attendees
  * - 'own-calendar': an appointment on my own calendar, nobody else involved
- * - 'draft': creates, edits or deletes a draft; nothing is sent
+ * - 'draft': creates, edits or deletes a draft; nothing is sent. update_draft, add_attachment and
+ *   delete_draft (and send_draft) act only on an item that is a draft: any other id is refused
+ *   (an error with code NOT_A_DRAFT), nothing changed, deleted or sent
  * - 'local': changes state without mailing anyone (mark read, files written)
  * - 'read': reads only
  */

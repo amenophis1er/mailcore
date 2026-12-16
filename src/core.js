@@ -486,15 +486,21 @@ export class Mailcore {
   /** New message: a draft, or sent at once with send: true → { sent, draftId, changeKey }. */
   compose({ account, ...o }) { return this.withClient(this.account(account).name, (c) => c.createMessage(o)); }
 
+  // Drafts only (updateDraft, addAttachment, removeAttachment, deleteDraft, send): each backend refuses, with
+  // NOT_A_DRAFT and nothing done, an item that is not a draft in its Drafts folder (see client.js). Mail read by
+  // an agent is written by strangers: an inbox message's id handed to one of these is never changed, sent or deleted.
   // an edited draft's cached copy is stale: drop it so the next read is live
   updateDraft(o) { return this.withClient(o.id, (c) => c.updateDraft(o)).then((r) => { this.noteRemoved(o.id); return r; }); }
   addAttachment(id, changeKey, att) { return this.withClient(id, (c) => c.addAttachment(id, changeKey, att)).then((r) => { this.noteRemoved(id); return r; }); }
   removeAttachment(id, changeKey, attachmentId) { return this.withClient(id, (c) => c.removeAttachment(id, changeKey, attachmentId)).then((r) => { this.noteRemoved(id); return r; }); }
-  /** Move to trash (a draft or a message). */
+  /** Move to trash (a draft or a message: what a trash command does). */
   deleteItem(id, changeKey) { return this.withClient(id, (c) => c.deleteItem(id, changeKey)).then((r) => { this.noteRemoved(id); return r; }); }
+  /** Move a draft to trash; anything that is not a draft is refused (NOT_A_DRAFT), nothing moved. */
+  deleteDraft(id, changeKey) { return this.withClient(id, (c) => c.deleteDraft(id, changeKey)).then((r) => { this.noteRemoved(id); return r; }); }
   markRead(id, isRead = true, changeKey) { return this.withClient(id, (c) => c.markRead(id, changeKey, isRead)).then((r) => { this.noteRead(id, isRead); return r; }); }
   /** Flag for follow-up (Exchange), or star (IMAP \Flagged); flagged: false clears it. */
   setFlag(id, flagged = true, changeKey) { return this.withClient(id, (c) => c.setFlag(id, changeKey, flagged)).then((r) => { this.noteFlagged(id, flagged); return r; }); }
+  /** Send a draft; anything that is not a draft is refused (NOT_A_DRAFT), nothing sent. */
   send(id, changeKey) { return this.withClient(id, (c) => c.sendItem(id, changeKey)); }
 
   /**

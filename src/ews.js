@@ -8,6 +8,7 @@ import { envelope, esc, dig, toArray, textOf, parseMailbox, assertSuccess } from
 import { calendarMethods } from './ews-calendar.js';
 import { authHeadersFrom } from './auth-headers.js';
 import { isAutoReply, AUTO_REPLY_HEADERS } from './auto-reply.js';
+import { notADraft } from './client.js';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -441,10 +442,11 @@ export class EwsClient {
   }
 
   /**
-   * Edit an existing draft: any of subject, body (Text or HTML), to, cc, bcc.
-   * Requires the current changeKey; returns the new one for further edits.
+   * Edit an existing draft: any of subject, body (Text or HTML), to, cc, bcc. Only a draft (#draft); the change
+   * carries the change key read with that check, and is refused by the server (NeverOverwrite) if the item changed
+   * since. Returns the new change key for further edits.
    */
-  async updateDraft({ id, changeKey, subject, body, bodyType = 'Text', to, cc, bcc }) {
+  async updateDraft({ id, subject, body, bodyType = 'Text', to, cc, bcc }) {
     const mailboxes = (list) =>
       list.map((a) => `<t:Mailbox><t:EmailAddress>${esc(a)}</t:EmailAddress></t:Mailbox>`).join('');
     const sets = [];
@@ -466,9 +468,10 @@ export class EwsClient {
         : '<t:DeleteItemField><t:FieldURI FieldURI="message:BccRecipients"/></t:DeleteItemField>');
     }
     if (sets.length === 0) throw new Error('updateDraft: nothing to change');
+    const { changeKey } = await this.#draft(id);
 
     const xml = `
-      <m:UpdateItem ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly">
+      <m:UpdateItem ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly">
         <m:ItemChanges>
           <t:ItemChange>
             <t:ItemId Id="${esc(id)}" ChangeKey="${esc(changeKey)}"/>
@@ -479,7 +482,7 @@ export class EwsClient {
 
     const json = await this.post(envelope(xml));
     const rm = dig(json, 'Envelope.Body.UpdateItemResponse.ResponseMessages.UpdateItemResponseMessage');
-    assertSuccess(rm, 'UpdateItem(draft)');
+    draftSuccess(rm, 'UpdateItem(draft)', id);
     const updated = dig(rm, 'Items.Message.ItemId');
     return { draftId: updated?.['@Id'] || id, changeKey: updated?.['@ChangeKey'] || null };
   }
@@ -489,8 +492,10 @@ export class EwsClient {
    * changeKey — the new one is returned for subsequent operations.
    * inline + contentId: an inline image for an HTML body (<img src="cid:ID">).
    */
-  async addAttachment(parentId, parentChangeKey, { name, contentBase64, contentType, inline = false, contentId }) {
-    const ck = parentChangeKey ? ` ChangeKey="${esc(parentChangeKey)}"` : '';
+  async addAttachment(parentId, _parentChangeKey, { name, contentBase64, contentType, inline = false, contentId }) {
+    // only to a draft (#draft), under the change key read with that check
+    const { changeKey } = await this.#draft(parentId);
+    const ck = changeKey ? ` ChangeKey="${esc(changeKey)}"` : '';
     const ct = contentType ? `<t:ContentType>${esc(contentType)}</t:ContentType>` : '';
     const cid = inline ? `<t:ContentId>${esc(contentId || name)}</t:ContentId>` : '';
     const xml = `
@@ -508,13 +513,18 @@ export class EwsClient {
       </m:CreateAttachment>`;
     const json = await this.post(envelope(xml));
     const rm = dig(json, 'Envelope.Body.CreateAttachmentResponse.ResponseMessages.CreateAttachmentResponseMessage');
-    assertSuccess(rm, 'CreateAttachment');
+    draftSuccess(rm, 'CreateAttachment', parentId);
     const att = dig(rm, 'Attachments.FileAttachment.AttachmentId');
     return { attachmentId: att?.['@Id'] || null, changeKey: att?.['@RootItemChangeKey'] || null };
   }
 
-  /** Remove one attachment from a draft. Returns the draft's new changeKey. */
-  async removeAttachment(_parentId, _parentChangeKey, attachmentId) {
+  /**
+   * Remove one attachment from a draft: the item must be a draft (#draft) and the attachment one of its own
+   * (DeleteAttachment takes no change key: this check is a step before it). Returns the draft's new changeKey.
+   */
+  async removeAttachment(parentId, _parentChangeKey, attachmentId) {
+    const { attachments } = await this.#draft(parentId);
+    if (!attachments.includes(attachmentId)) throw new Error(`attachment "${attachmentId}" not found on this draft`);
     const xml = `
       <m:DeleteAttachment>
         <m:AttachmentIds><t:AttachmentId Id="${esc(attachmentId)}"/></m:AttachmentIds>
@@ -525,21 +535,25 @@ export class EwsClient {
     return { changeKey: dig(rm, 'RootItemId')?.['@RootItemChangeKey'] || null };
   }
 
-  /** Send an existing draft (used by the CLI's --send after attaching). */
-  async sendItem(id, changeKey) {
-    // Exchange needs the draft's current ChangeKey to send it; a caller that has only the id gets it looked up here
-    if (!changeKey) changeKey = (await this.getMessage(id)).changeKey;
+  /**
+   * Send an existing draft (used by the CLI's --send after attaching). Only a draft (#draft): it is sent under the
+   * change key read with that check, which Exchange refuses if the item changed since.
+   */
+  async sendItem(id) {
+    let changeKey;
+    try { ({ changeKey } = await this.#draft(id)); } catch (e) { throw Object.assign(e, { sentNothing: true }); } // (nothing handed over yet)
     const ck = changeKey ? ` ChangeKey="${esc(changeKey)}"` : '';
     const xml = `
       <m:SendItem SaveItemToFolder="true">
         <m:ItemIds><t:ItemId Id="${esc(id)}"${ck}/></m:ItemIds>
         <m:SavedItemFolderId><t:DistinguishedFolderId Id="sentitems"/></m:SavedItemFolderId>
       </m:SendItem>`;
-    const json = await this.post(envelope(xml));
+    const json = await this.post(envelope(xml)).catch((e) => { throw sendFailure(e); });
     const rm = dig(json, 'Envelope.Body.SendItemResponse.ResponseMessages.SendItemResponseMessage');
-    // a failed send may still have gone out (Exchange has sent one and answered with an error): never retry blind
-    try { assertSuccess(rm, 'SendItem'); }
-    catch (err) { throw new Error(`${err.message}. It may still have been sent: look in Sent before trying again.`); }
+    // a failed send may still have gone out (Exchange has sent one and answered with an error): never retry blind.
+    // A change key refused (the item changed or moved since the check) is no send.
+    try { draftSuccess(rm, 'SendItem', id); }
+    catch (err) { if (err.code === 'NOT_A_DRAFT') throw err; throw new Error(`${err.message}. It may still have been sent: look in Sent before trying again.`); }
     return true;
   }
 
@@ -554,6 +568,63 @@ export class EwsClient {
     const rm = dig(json, 'Envelope.Body.DeleteItemResponse.ResponseMessages.DeleteItemResponseMessage');
     assertSuccess(rm, 'DeleteItem');
     return true;
+  }
+
+  /** Move a draft to Deleted Items: only a draft (#draft), under the change key read with that check. */
+  async deleteDraft(id) {
+    const { changeKey } = await this.#draft(id);
+    const ck = changeKey ? ` ChangeKey="${esc(changeKey)}"` : '';
+    const xml = `
+      <m:DeleteItem DeleteType="MoveToDeletedItems">
+        <m:ItemIds><t:ItemId Id="${esc(id)}"${ck}/></m:ItemIds>
+      </m:DeleteItem>`;
+    const json = await this.post(envelope(xml));
+    const rm = dig(json, 'Envelope.Body.DeleteItemResponse.ResponseMessages.DeleteItemResponseMessage');
+    draftSuccess(rm, 'DeleteItem(draft)', id);
+    return true;
+  }
+
+  /** The Drafts folder's id (asked once). */
+  async #draftsFolderId() {
+    if (this._draftsId) return this._draftsId;
+    const json = await this.post(envelope(`
+      <m:GetFolder>
+        <m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape>
+        <m:FolderIds><t:DistinguishedFolderId Id="drafts"/></m:FolderIds>
+      </m:GetFolder>`));
+    const rm = dig(json, 'Envelope.Body.GetFolderResponse.ResponseMessages.GetFolderResponseMessage');
+    assertSuccess(rm, 'GetFolder(drafts)');
+    const id = Object.values(toArray(rm)[0]?.Folders || {}).flatMap((v) => toArray(v))[0]?.FolderId?.['@Id'];
+    if (!id) throw new Error('GetFolder(drafts): the server gave no folder id');
+    return (this._draftsId = id);
+  }
+
+  /**
+   * The draft an id names, as read now: { changeKey, attachments (their ids) }. An item that is not in the Drafts
+   * folder, or not IsDraft, or not there, is NOT_A_DRAFT. The change that follows carries this change key, so that
+   * the server refuses it if the item changed (or moved) since.
+   */
+  async #draft(id) {
+    const drafts = await this.#draftsFolderId();
+    const json = await this.post(envelope(`
+      <m:GetItem>
+        <m:ItemShape>
+          <t:BaseShape>IdOnly</t:BaseShape>
+          <t:AdditionalProperties>
+            <t:FieldURI FieldURI="item:ParentFolderId"/>
+            <t:FieldURI FieldURI="item:IsDraft"/>
+            <t:FieldURI FieldURI="item:Attachments"/>
+          </t:AdditionalProperties>
+        </m:ItemShape>
+        <m:ItemIds><t:ItemId Id="${esc(id)}"/></m:ItemIds>
+      </m:GetItem>`));
+    const rm = dig(json, 'Envelope.Body.GetItemResponse.ResponseMessages.GetItemResponseMessage');
+    const first = toArray(rm)[0];
+    if (first && first['@ResponseClass'] !== 'Success' && /^ErrorItemNotFound$|^ErrorInvalidId/.test(textOf(first.ResponseCode))) throw notADraft(id);
+    assertSuccess(rm, 'GetItem(draft)');
+    const item = Object.values(first.Items || {}).flatMap((v) => toArray(v))[0];
+    if (!item || item.ParentFolderId?.['@Id'] !== drafts || String(textOf(item.IsDraft)) !== 'true') throw notADraft(id);
+    return { changeKey: item.ItemId?.['@ChangeKey'] || '', attachments: attachmentsIn(item).map((a) => a.id) };
   }
 
   /**
@@ -616,7 +687,7 @@ export class EwsClient {
         </m:Items>
       </m:CreateItem>`;
 
-    const json = await this.post(envelope(xml));
+    const json = await this.post(envelope(xml)).catch((e) => { throw send ? sendFailure(e) : e; });
     const rm = dig(json, 'Envelope.Body.CreateItemResponse.ResponseMessages.CreateItemResponseMessage');
     assertSuccess(rm, send ? 'CreateItem(send)' : 'CreateItem(draft)');
     const created = dig(rm, 'Items.Message.ItemId');
@@ -885,6 +956,35 @@ export const FOLDERS = {
   trash: 'deleteditems',
   archive: 'archive'
 };
+
+/**
+ * A request that sends (SendItem, CreateItem with SendAndSaveCopy) that failed without an EWS answer, marked by how
+ * far it went: sentNothing when nothing reached Exchange to act on (the sign-in refused, a redirect refused, no
+ * connection made: refused, no such host, unreachable, a certificate refused); SEND_UNKNOWN (its own code kept as
+ * priorCode) when the request may have been taken and the answer was lost (an HTTP 5xx, the line cut, a timeout).
+ * Any other HTTP status (a 4xx) is a refusal and left as it is. The message is never changed.
+ */
+export function sendFailure(e) {
+  if (!e || typeof e !== 'object') return e;
+  if (e.code === 'EWS_AUTH' || e.code === 'EWS_REDIRECT') return Object.assign(e, { sentNothing: true });
+  const status = Number(/^EWS HTTP (\d+)/.exec(String(e.message))?.[1]);
+  if (status) return status >= 500 ? Object.assign(e, { status, priorCode: e.code, code: 'SEND_UNKNOWN' }) : Object.assign(e, { status });
+  if (/^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN|ERR_TLS_CERT_ALTNAME_INVALID|CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT)/.test(String(e.code || ''))) return Object.assign(e, { sentNothing: true });
+  return Object.assign(e, { priorCode: e.code, code: 'SEND_UNKNOWN' });
+}
+
+/**
+ * assertSuccess for a change made to a draft under the change key read with its check: the server refusing that
+ * key (the item changed or moved since) or no longer finding the item is NOT_A_DRAFT, nothing done.
+ */
+function draftSuccess(rm, op, id) {
+  try { assertSuccess(rm, op); } catch (e) {
+    if (/^(ErrorIrresolvableConflict|ErrorStaleObject|ErrorItemNotFound|ErrorChangeKeyRequired)/.test(textOf(e.ewsCode))) {
+      throw Object.assign(notADraft(id), { message: `not a draft (it changed or left Drafts meanwhile; ${op}: ${textOf(e.ewsCode)}): ${id}`, ewsCode: e.ewsCode });
+    }
+    throw e;
+  }
+}
 
 function parseListItem(m) {
   const from = dig(m, 'From.Mailbox');

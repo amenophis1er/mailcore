@@ -7,6 +7,9 @@
 // Email keeps its id when it moves between mailboxes. A message is read whole (its raw blob, parsed by mailparser
 // as the IMAP backend parses it), so it reads, replies and forwards exactly as there. Emails are immutable: an
 // edited draft is imported anew and the old one destroyed, so updateDraft/addAttachment return the NEW id.
+// What acts on a draft (updateDraft, addAttachment, removeAttachment, sendItem, deleteDraft) acts only on an Email in
+// the Drafts mailbox with $draft (#draft), and the change it makes is guarded by the state that was read in
+// (ifInState: refused by the server if anything changed since; #onDraft). The changeKey is never taken as the id.
 //
 // No changesIn/newSince/listByUids: those speak of message numbers in one folder (IMAP's UIDs), which JMAP does not
 // have. Without them a caller keeps an account in step by listing it (findInbox), as it does Exchange; push (see
@@ -18,6 +21,7 @@ import { simpleParser } from 'mailparser';
 import { displayNameOf, jmapSessionUrl } from './accounts.js';
 import { FOLDERS, FOLDER_NAMES, shaped, addrs, compose, isAttachment, stripHtml, replyMail, forwardMail, draftMail, withoutBcc, withMessageId, newMessageId } from './imap.js';
 import { AUTH_HEADER_NAMES, authHeadersFrom } from './auth-headers.js';
+import { notADraft } from './client.js';
 import { isAutoReply, AUTO_REPLY_HEADERS } from './auto-reply.js';
 
 const CORE = 'urn:ietf:params:jmap:core';
@@ -264,7 +268,12 @@ export class JmapClient {
       const byName = list.find((b) => !b.parentId && FOLDER_NAMES[f].includes(String(b.name || '').toLowerCase()));
       map[f] = (override && find(override)?.id) || byRole?.id || byName?.id || null;
     }
-    this._boxes = { map, find };
+    // the mailboxes that hold no draft: those of a role other than drafts, as the server reports it, and the
+    // destinations configured for those folders (jmap.folders), whichever they are
+    const NOT_DRAFTS = ['inbox', 'sent', 'archive', 'junk', 'trash'];
+    const notDrafts = new Set([...list.filter((b) => NOT_DRAFTS.includes(String(b.role || '').toLowerCase())).map((b) => b.id), ...NOT_DRAFTS.map((f) => map[f]).filter(Boolean)]);
+    if (map.drafts) notDrafts.delete(map.drafts);
+    this._boxes = { map, find, notDrafts };
     return this._boxes;
   }
 
@@ -430,11 +439,11 @@ export class JmapClient {
     return { sent: true, draftId: sentId, changeKey: sentId };
   }
 
-  async updateDraft({ id, changeKey, subject, body, bodyType = 'Text', to, cc, bcc }) {
+  async updateDraft({ id, subject, body, bodyType = 'Text', to, cc, bcc }) {
     if (subject === undefined && body === undefined && to === undefined && cc === undefined && bcc === undefined) {
       throw new Error('updateDraft: nothing to change');
     }
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail) => {
+    const draftId = await this.#rewriteDraft(id, (mail) => {
       if (subject !== undefined) mail.subject = subject;
       if (body !== undefined) {
         if (bodyType === 'HTML') { mail.html = body; mail.text = stripHtml(body); }
@@ -447,8 +456,8 @@ export class JmapClient {
     return { draftId, changeKey: draftId };
   }
 
-  async addAttachment(id, changeKey, { name, contentBase64, contentType, inline = false, contentId }) {
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail) => {
+  async addAttachment(id, _changeKey, { name, contentBase64, contentType, inline = false, contentId }) {
+    const draftId = await this.#rewriteDraft(id, (mail) => {
       mail.attachments.push({
         filename: name, content: Buffer.from(contentBase64, 'base64'), contentType: contentType || undefined,
         ...(inline ? { cid: contentId || name, contentDisposition: 'inline' } : {})
@@ -457,8 +466,8 @@ export class JmapClient {
     return { attachmentId: name, draftId, changeKey: draftId };
   }
 
-  async removeAttachment(id, changeKey, attId) {
-    const draftId = await this.#rewriteDraft(changeKey || id, (mail, parsed) => {
+  async removeAttachment(id, _changeKey, attId) {
+    const draftId = await this.#rewriteDraft(id, (mail, parsed) => {
       const at = (parsed.attachments || []).findIndex((x, i) => isAttachment(x, i, attId) || x.filename === attId);
       if (at < 0) throw new Error(`attachment "${attId}" not found on this draft`);
       mail.attachments.splice(at, 1);
@@ -466,19 +475,80 @@ export class JmapClient {
     return { draftId, changeKey: draftId };
   }
 
-  async sendItem(id, changeKey) {
-    const draft = changeKey || id;
-    const { parsed, raw } = await this.#read(draft);
-    const to = [...addrs(parsed.to), ...addrs(parsed.cc), ...addrs(parsed.bcc)].map((a) => a.email).filter(Boolean);
-    if (to.length === 0) throw new Error('sendItem: the draft has no recipients');
-    const from = addrs(parsed.from)[0]?.email || this.self;
-    // as on IMAP: under a Message-ID of its own, not its draft's, and with no Bcc in what the others receive (the
-    // copy kept in Sent has it)
-    const mail = withMessageId(raw, newMessageId(from));
-    await this.#submit(withoutBcc(mail), { from, to }, { sentCopy: addrs(parsed.bcc).length ? mail : null });
+  async sendItem(id) {
+    await this.#onDraft(id, async (e, state) => {
+      let raw, parsed;
+      try { raw = await this.#download(e.blobId, 'message/rfc822', 'message.eml'); parsed = await simpleParser(raw); } catch (err) { throw Object.assign(err, { sentNothing: true }); }
+      const to = [...addrs(parsed.to), ...addrs(parsed.cc), ...addrs(parsed.bcc)].map((a) => a.email).filter(Boolean);
+      if (to.length === 0) throw Object.assign(new Error('sendItem: the draft has no recipients'), { sentNothing: true });
+      const from = addrs(parsed.from)[0]?.email || this.self;
+      // as on IMAP: under a Message-ID of its own, not its draft's, and with no Bcc in what the others receive (the
+      // copy kept in Sent has it). The copy submitted is imported only if nothing changed since the draft was read
+      // (ifInState): a draft that left Drafts meanwhile is not sent.
+      const mail = withMessageId(raw, newMessageId(from));
+      await this.#submit(withoutBcc(mail), { from, to }, { sentCopy: addrs(parsed.bcc).length ? mail : null, ifInState: state });
+    }, ['blobId'], { beforeSend: true });
     // It has left. Removing the draft never makes this a send that failed (whoever tries again would send it twice).
-    try { await this.#destroy([draft]); } catch { try { await this.#destroy([draft]); } catch {} }
+    try { await this.#destroyDraft(id); } catch { try { await this.#destroyDraft(id); } catch {} }
     return true;
+  }
+
+  /** Move a draft to the trash, if nothing changed since it was found a draft (ifInState); anything else is NOT_A_DRAFT. */
+  async deleteDraft(id) {
+    const trash = await this.#folder('trash');
+    await this.#onDraft(id, async (e, state) => {
+      const r = await this.#one('Email/set', { ifInState: state, update: { [id]: { mailboxIds: { [trash]: true } } } });
+      if (r.updated && id in r.updated) return;
+      throw r.notUpdated?.[id]?.type === 'notFound' ? notADraft(id) : setError('Email/set', r.notUpdated?.[id]);
+    });
+    return true;
+  }
+
+  /**
+   * The draft an id names, as read now: its Email (`properties` too) and the Email state it was read in. An Email
+   * that is not in the Drafts mailbox with $draft (or is not there) is NOT_A_DRAFT.
+   */
+  async #draft(id, properties = []) {
+    if (!isJmapId(id)) throw notADraft(id);
+    const drafts = await this.#folder('drafts');
+    const { notDrafts } = await this.#mailboxes();
+    const r = await this.#one('Email/get', { ids: [id], properties: ['id', 'mailboxIds', 'keywords', ...properties] });
+    const e = (r.list || []).find((x) => x.id === id);
+    const isDraft = !!e && Object.entries(e.keywords || {}).some(([k, v]) => v && k.toLowerCase() === '$draft');
+    // (in Drafts, and in no mailbox of another role: a message also in the inbox, Sent, the archive, junk or the
+    // trash is not a draft; mailboxes of one's own beside Drafts are labels, and fine)
+    const elsewhere = Object.entries(e?.mailboxIds || {}).some(([box, on]) => on && notDrafts.has(box));
+    if (!e || !e.mailboxIds?.[drafts] || !isDraft || elsewhere) throw notADraft(id);
+    if (r.state == null) throw Object.assign(new Error('the JMAP server gives no Email state: the draft cannot be changed safely'), { sentNothing: true });
+    return { email: e, state: String(r.state) };
+  }
+
+  /**
+   * act(email, state) on the draft an id names, `state` being what it was found a draft in: every change act makes
+   * passes it as ifInState, so the server refuses it (stateMismatch) when anything changed since. Refused so, it is
+   * tried again from the check (at most twice more): a draft that left Drafts meanwhile is then NOT_A_DRAFT.
+   */
+  async #onDraft(id, act, properties, { beforeSend = false } = {}) {
+    for (let tries = 0; ; tries++) {
+      // (before a send, a failure of this read sent nothing)
+      const { email, state } = await this.#draft(id, properties).catch((e) => { throw beforeSend && e && typeof e === 'object' ? Object.assign(e, { sentNothing: true }) : e; });
+      try { return await act(email, state); } catch (e) {
+        if (e?.jmapType !== 'stateMismatch' || tries >= 2) throw e;
+      }
+    }
+  }
+
+  /** Destroy a draft, if it still is one (checked, and destroyed under ifInState); one that is gone or no longer a draft is left. */
+  async #destroyDraft(id) {
+    try {
+      await this.#onDraft(id, async (e, state) => {
+        const r = await this.#one('Email/set', { ifInState: state, destroy: [id] });
+        const no = r.notDestroyed?.[id];
+        if (no && no.type !== 'notFound') throw setError('Email/set', no);
+      });
+    } catch (e) {
+      if (e?.code !== 'NOT_A_DRAFT') throw e;
+    }
   }
 
   /** A raw message into Drafts (with its Bcc: a draft remembers it), as a draft: its new id. */
@@ -487,22 +557,31 @@ export class JmapClient {
     return this.#import(await compose(mail, { keepBcc: true }), { [drafts]: true }, { $draft: true, $seen: true });
   }
 
-  async #import(raw, mailboxIds, keywords) {
+  /** `ifInState`: imported only if the account's Emails are still in that state (else stateMismatch, nothing made). */
+  async #import(raw, mailboxIds, keywords, { ifInState = null } = {}) {
     const blobId = await this.#upload(raw, 'message/rfc822');
-    const r = await this.#one('Email/import', { emails: { m: { blobId, mailboxIds, keywords } } });
+    const r = await this.#one('Email/import', { ...(ifInState != null ? { ifInState } : {}), emails: { m: { blobId, mailboxIds, keywords } } });
     const id = r.created?.m?.id;
     if (!id) throw setError('Email/import', r.notCreated?.m);
     return id;
   }
 
-  /** A draft written again: read, changed by `mutate(mail, parsed)`, imported as a new draft; the old one goes. Its new id. */
+  /**
+   * A draft written again: read, changed by `mutate(mail, parsed)`, imported as a new draft only if nothing changed
+   * since it was found a draft (ifInState); the old one then goes, if it still is a draft. Its new id.
+   */
   async #rewriteDraft(id, mutate) {
-    const { parsed } = await this.#read(id);
-    const mail = draftMail(parsed, { self: this.self, from: this.#from });
-    mutate(mail, parsed);
-    const newId = await this.#importDraft(mail);
+    const drafts = await this.#folder('drafts');
+    const newId = await this.#onDraft(id, async (e, state) => {
+      const parsed = await simpleParser(await this.#download(e.blobId, 'message/rfc822', 'message.eml'));
+      const mail = draftMail(parsed, { self: this.self, from: this.#from });
+      mutate(mail, parsed);
+      // (in the mailboxes the draft was in: Drafts, and any labels of one's own beside it)
+      const boxes = Object.fromEntries(Object.entries(e.mailboxIds || {}).filter(([, v]) => v));
+      return this.#import(await compose(mail, { keepBcc: true }), { ...boxes, [drafts]: true }, { $draft: true, $seen: true }, { ifInState: state });
+    }, ['blobId']);
     // (the new draft is there: an old one that will not go is not a reason to lose its id)
-    try { await this.#destroy([id]); } catch { try { await this.#destroy([id]); } catch {} }
+    try { await this.#destroyDraft(id); } catch { try { await this.#destroyDraft(id); } catch {} }
     return newId;
   }
 
@@ -515,12 +594,17 @@ export class JmapClient {
    * method error, or the request refused as a whole: a 4xx, or nothing sent at all). A network failure, a timeout,
    * a 5xx or an answer that says nothing about it may come after the mail left: SEND_UNKNOWN, and the copy is kept.
    */
-  async #submit(raw, { from, to }, { sentCopy = null } = {}) {
-    const s = await this.session();
-    if (!s.submissionAccountId) throw new Error('this JMAP account cannot send (the server offers no submission)');
-    const [drafts, sent] = [await this.#folder('drafts'), await this.#folder('sent')]; // (before anything leaves)
-    const identityId = await this.#identity(from);
-    const emailId = await this.#import(raw, { [drafts]: true }, { $draft: true, $seen: true });
+  async #submit(raw, { from, to }, { sentCopy = null, ifInState = null } = {}) {
+    // (nothing is handed to the submission yet: a failure here sent nothing, sentNothing; `ifInState`: see sendItem)
+    let s, sent, identityId, emailId;
+    try {
+      s = await this.session();
+      if (!s.submissionAccountId) throw new Error('this JMAP account cannot send (the server offers no submission)');
+      const drafts = await this.#folder('drafts');
+      sent = await this.#folder('sent'); // (before anything leaves)
+      identityId = await this.#identity(from);
+      emailId = await this.#import(raw, { [drafts]: true }, { $draft: true, $seen: true }, { ifInState });
+    } catch (e) { throw Object.assign(e, { sentNothing: true }); }
     const notSent = async (e) => { await this.#destroy([emailId]).catch(() => {}); return e; }; // the copy made for it goes
     let r;
     try {
@@ -531,6 +615,8 @@ export class JmapClient {
       }, 's']]);
     } catch (e) {
       if (e?.jmapType || e?.sentNothing || (e?.status >= 400 && e?.status < 500)) throw await notSent(e);
+      // no connection was made at all (refused, no such host, unreachable): the request never left
+      if (e?.code === 'MAIL_NETWORK' && NO_CONNECTION.test(String(e.cause?.cause?.code || e.cause?.code || ''))) throw await notSent(Object.assign(e, { sentNothing: true }));
       throw sendUnknown(e);
     }
     const answer = r.get('s');
@@ -656,6 +742,9 @@ function listItem(e) {
     inReplyTo: bracketed(e.inReplyTo)
   };
 }
+
+/** The codes of a connection never made (the request never left). */
+const NO_CONNECTION = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN)$/;
 
 /** A submission that may or may not have gone (the request went out, no answer came that says). */
 const sendUnknown = (cause) => Object.assign(new Error('the server may have sent it: check Sent before sending again', { cause }), { code: 'SEND_UNKNOWN' });

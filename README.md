@@ -193,7 +193,8 @@ Ids are `"<account>:<id>"` everywhere, so any id routes back to its account.
 | `awaitingThem({ account?, days?, limit?, olderThanHours? })` | threads whose last message is mine, to someone else, unanswered |
 | `getAttachment(id, attachmentId)`, `saveAttachments(id, dir, { only? })` | attachments |
 | `reply(id, body, { all?, send?, bodyType? })`, `forward(id, body, { to?, cc?, bcc? })`, `compose({ account, to, cc, bcc, subject, body, bodyType, send? })` | drafts and send |
-| `updateDraft({ id, …, keepQuoted? })`, `addAttachment(id, ck, att)`, `removeAttachment(id, ck, attId)`, `deleteItem(id)`, `markRead(id, isRead?)`, `setFlag(id, flagged?)`, `send(id)` | draft and message changes |
+| `updateDraft({ id, …, keepQuoted? })`, `addAttachment(id, ck, att)`, `removeAttachment(id, ck, attId)`, `deleteDraft(id)`, `send(id)` | draft changes: drafts only (anything not a draft in the Drafts folder is refused, `NOT_A_DRAFT`) |
+| `deleteItem(id)`, `markRead(id, isRead?)`, `setFlag(id, flagged?)` | message changes (any message) |
 | `moveItems(ids, folder, { onError? })` | move across accounts: old id → new id (null: no longer there); ids missing were not moved |
 | `people(q, { accounts?, limit? })` | people of the cached mail (senders and fellow recipients, newsletters and robots out) |
 | `client(name)`, `withClient(account, fn)` | an `AccountClient` for anything else, with the auth-retry policy |
@@ -320,6 +321,15 @@ description names it), `sendDisabledHint` (what the refusal tells the user to do
 (`(path) => bytes`, or a promise of them: add_attachment then gets the file only from it and never opens the path
 itself, so a product can check and read in one step; a throw is the tool's error).
 
+The draft tools (update_draft, add_attachment, delete_draft, send_draft) act only on an item that is a draft in the
+account's Drafts folder: an inbox message's id (or a changeKey that is one) is refused with `NOT_A_DRAFT`, nothing
+changed, deleted or sent. The check is the core's (`updateDraft`, `addAttachment`, `deleteDraft`, `send`), so it
+holds for any caller, and is part of the change where the protocol allows (see `client.js`). Every draft-changing call (`updateDraft`, `addAttachment`,
+`removeAttachment`, and the tools that use them) returns the id to use next as `draftId` (IMAP and JMAP write the
+draft again under a new id; the old one is gone): callers must carry it forward, never the first id. A draft is a message in the Drafts mailbox that carries the draft flag (`\Draft` on IMAP,
+`$draft` on JMAP, IsDraft on Exchange); a message without it, for example one filed in Drafts by hand, is not edited,
+sent or deleted by these methods.
+
 save_attachments writes only inside `attachmentsDir`: an agent's `dir` is a sub-folder of it, an absolute path or
 `..` is refused, and the folder, once created and every symbolic link resolved, must be `attachmentsDir` (resolved
 too, so it may itself be a link) or inside it, else nothing is written. Without `attachmentsDir` the tool refuses.
@@ -350,6 +360,7 @@ Errors are plain `Error`s with a `code`:
 | `MAIL_NETWORK` | the server could not be reached |
 | `MAIL_BUSY` | an IMAP account stayed busy longer than `turnWaitMs` (default 20000 ms) |
 | `SEND_UNKNOWN` | a send whose answer never came: check Sent before sending again |
+| `NOT_A_DRAFT` | a draft-only call (update, attach, delete draft, send) on an item that is not a draft: nothing done |
 | `JMAP_UNSAFE`, `EWS_REDIRECT` | refused because the key or the sign-in would go somewhere unsafe |
 | `NO_MAIL`, `NO_CALENDAR` | the account holds no mail (calendar only), or has no calendar |
 | `CACHE_KEY` | the cache cannot be decrypted with the key given |

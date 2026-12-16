@@ -260,6 +260,7 @@ export interface AuthHeaders {
 
 export interface UserPhoto { contentType: 'image/jpeg' | 'image/png' | 'image/gif'; data: Buffer }
 
+/** draftId: the draft's id to use next (IMAP and JMAP write an edited draft again under a new id); changeKey: its version. */
 export interface DraftResult { draftId: string | null; changeKey: string | null }
 export interface SendResult extends DraftResult { sent: boolean }
 
@@ -514,7 +515,7 @@ export class AccountClient {
   draftReply(id: string, changeKey: string | null | undefined, body: string, opts?: { bodyType?: BodyType }): Promise<DraftResult>;
   draftReplyAll(id: string, changeKey: string | null | undefined, body: string, opts?: { bodyType?: BodyType }): Promise<DraftResult>;
   draftForward(id: string, changeKey: string | null | undefined, body: string, opts?: { bodyType?: BodyType; to?: string[]; cc?: string[]; bcc?: string[] }): Promise<DraftResult>;
-  removeAttachment(id: string, changeKey: string | null | undefined, attachmentId: string): Promise<{ changeKey: string | null }>;
+  removeAttachment(id: string, changeKey: string | null | undefined, attachmentId: string): Promise<{ changeKey: string | null; /** IMAP and JMAP: the draft, written again under a new id: the id to use next */ draftId?: string }>;
   createMessage(opts: Omit<ComposeOptions, 'account'>): Promise<SendResult>;
   /** Directory and contacts matching `query` (Exchange); [] elsewhere. */
   resolveNames(query: string): Promise<Person[]>;
@@ -522,9 +523,13 @@ export class AccountClient {
   /** `all`: those without an address too (with a name or a phone; `email` '') */
   contacts(opts?: { limit?: number; all?: boolean }): Promise<Contact[]>;
   updateDraft(opts: UpdateDraftOptions): Promise<DraftResult>;
-  addAttachment(id: string, changeKey: string | null | undefined, attachment: NewAttachment): Promise<{ attachmentId: string | null; changeKey: string | null; /** IMAP: the draft, written again under a new id */ draftId?: string }>;
+  addAttachment(id: string, changeKey: string | null | undefined, attachment: NewAttachment): Promise<{ attachmentId: string | null; changeKey: string | null; /** IMAP and JMAP: the draft, written again under a new id: the id to use next */ draftId?: string }>;
+  /** Drafts only: anything that is not a draft in the Drafts folder is refused (code NOT_A_DRAFT), nothing sent. */
   sendItem(id: string, changeKey?: string | null): Promise<boolean>;
+  /** Move to trash: any message (a trash command). */
   deleteItem(id: string, changeKey?: string | null): Promise<boolean>;
+  /** Move a draft to trash; anything that is not a draft is refused (code NOT_A_DRAFT), nothing moved. */
+  deleteDraft(id: string, changeKey?: string | null): Promise<boolean>;
   /** Map old id → new id, or → null for a message no longer there; ids missing were not moved. */
   moveItems(ids: string[], folder: Folder): Promise<Map<string, string | null>>;
   markRead(id: string, changeKey: string | null | undefined, isRead: boolean): Promise<boolean>;
@@ -826,10 +831,18 @@ export class Mailcore {
   /** A forward draft (never sent here); the server adds the original and its attachments. */
   forward(id: string, body: string, opts?: { to?: string[]; cc?: string[]; bcc?: string[]; changeKey?: string; bodyType?: BodyType }): Promise<DraftResult>;
   compose(opts: ComposeOptions): Promise<SendResult>;
+  /**
+   * Drafts only (updateDraft, addAttachment, removeAttachment, deleteDraft, send): an id that is not a draft in the
+   * account's Drafts folder (an inbox message's) is refused with code NOT_A_DRAFT, nothing changed, deleted or sent.
+   * On IMAP and JMAP the changeKey is never taken as the id.
+   */
   updateDraft(opts: UpdateDraftOptions): Promise<DraftResult>;
-  addAttachment(id: string, changeKey: string | null | undefined, attachment: NewAttachment): Promise<{ attachmentId: string | null; changeKey: string | null; /** IMAP: the draft, written again under a new id */ draftId?: string }>;
-  removeAttachment(id: string, changeKey: string | null | undefined, attachmentId: string): Promise<{ changeKey: string | null }>;
+  addAttachment(id: string, changeKey: string | null | undefined, attachment: NewAttachment): Promise<{ attachmentId: string | null; changeKey: string | null; /** IMAP and JMAP: the draft, written again under a new id: the id to use next */ draftId?: string }>;
+  removeAttachment(id: string, changeKey: string | null | undefined, attachmentId: string): Promise<{ changeKey: string | null; /** IMAP and JMAP: the draft, written again under a new id: the id to use next */ draftId?: string }>;
+  /** Move to trash: any message, a draft or not (what a trash command does). */
   deleteItem(id: string, changeKey?: string | null): Promise<boolean>;
+  /** Move a draft to trash; anything that is not a draft is refused (code NOT_A_DRAFT), nothing moved. */
+  deleteDraft(id: string, changeKey?: string | null): Promise<boolean>;
   markRead(id: string, isRead?: boolean, changeKey?: string | null): Promise<boolean>;
   setFlag(id: string, flagged?: boolean, changeKey?: string | null): Promise<boolean>;
   /**
@@ -837,6 +850,7 @@ export class Mailcore {
    * were not moved (their account failed: onError is told; without it the error is thrown when nothing moved).
    */
   moveItems(ids: string[], folder: Folder, opts?: { onError?: OnAccountError }): Promise<Map<string, string | null>>;
+  /** Send a draft; anything that is not a draft is refused (code NOT_A_DRAFT), nothing sent. */
   send(id: string, changeKey?: string | null): Promise<boolean>;
   /** People of the cached mail (see MailCache.people); [] without a cache. */
   people(q?: string, opts?: { accounts?: string[]; limit?: number }): Array<Person & { n: number; /** when they last wrote, or were written to (ISO) */ last?: string }>;
